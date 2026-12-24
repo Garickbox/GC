@@ -5,10 +5,12 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.garickbox.gc.core.model.FaceProfile
 import com.garickbox.gc.core.model.GazeCalibrationModel
 import com.garickbox.gc.core.model.ModeConfig
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +27,10 @@ class GcPreferences(private val context: Context) {
         val CURSOR_ALPHA = floatPreferencesKey("cursor_alpha")
         val CURSOR_SPEED = floatPreferencesKey("cursor_speed")
         val SMOOTHING = floatPreferencesKey("smoothing_strength")
+        val DEADZONE = floatPreferencesKey("deadzone_px")
+        val TARGET_SNAP = booleanPreferencesKey("target_snap_enabled")
+        val SNAP_RADIUS = floatPreferencesKey("snap_radius_dp")
+        val AUTO_CAL = booleanPreferencesKey("auto_cal_enabled")
         val DWELL_ENABLED = booleanPreferencesKey("dwell_click_enabled")
         val DWELL_MS = longPreferencesKey("dwell_click_ms")
         val LEFT_EYE_CLICK = booleanPreferencesKey("left_eye_click_enabled")
@@ -32,22 +38,31 @@ class GcPreferences(private val context: Context) {
         val SWAP_EYES = booleanPreferencesKey("swap_eyes")
         val BLINK_THRESHOLD = floatPreferencesKey("blink_threshold")
         val EDGE_SCROLL = booleanPreferencesKey("edge_scroll_enabled")
+        val CHEEK_PUFF_BACK = booleanPreferencesKey("cheek_puff_back")
+        val MOUTH_SHIFT_SCROLL = booleanPreferencesKey("mouth_shift_scroll")
+        val JAW_OPEN_CLICK = booleanPreferencesKey("jaw_open_click")
+        val BROW_UP_RECENTER = booleanPreferencesKey("brow_up_recenter")
         val CALIBRATION = stringPreferencesKey("gaze_calibration")
+        val FACE_PROFILE = stringPreferencesKey("face_profile")
+        val AUTO_BIAS_X = floatPreferencesKey("auto_bias_x")
+        val AUTO_BIAS_Y = floatPreferencesKey("auto_bias_y")
     }
 
     val configFlow: Flow<ModeConfig> = context.gcDataStore.data
-        .catch { e ->
-            if (e is IOException) emit(androidx.datastore.preferences.core.emptyPreferences())
-            else throw e
-        }
+        .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
         .map { prefs -> readConfig(prefs) }
 
     val calibrationFlow: Flow<GazeCalibrationModel?> = context.gcDataStore.data
-        .catch { e ->
-            if (e is IOException) emit(androidx.datastore.preferences.core.emptyPreferences())
-            else throw e
-        }
+        .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
         .map { prefs -> GazeCalibrationModel.deserialize(prefs[Keys.CALIBRATION]) }
+
+    val faceProfileFlow: Flow<FaceProfile?> = context.gcDataStore.data
+        .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+        .map { prefs -> FaceProfile.deserialize(prefs[Keys.FACE_PROFILE]) }
+
+    val autoBiasFlow: Flow<Pair<Float, Float>> = context.gcDataStore.data
+        .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+        .map { prefs -> (prefs[Keys.AUTO_BIAS_X] ?: 0f) to (prefs[Keys.AUTO_BIAS_Y] ?: 0f) }
 
     suspend fun updateConfig(transform: (ModeConfig) -> ModeConfig) {
         context.gcDataStore.edit { prefs ->
@@ -57,6 +72,10 @@ class GcPreferences(private val context: Context) {
             prefs[Keys.CURSOR_ALPHA] = next.cursorAlpha
             prefs[Keys.CURSOR_SPEED] = next.cursorSpeed
             prefs[Keys.SMOOTHING] = next.smoothingStrength
+            prefs[Keys.DEADZONE] = next.deadzonePx
+            prefs[Keys.TARGET_SNAP] = next.targetSnapEnabled
+            prefs[Keys.SNAP_RADIUS] = next.snapRadiusDp
+            prefs[Keys.AUTO_CAL] = next.autoCalibrateEnabled
             prefs[Keys.DWELL_ENABLED] = next.dwellClickEnabled
             prefs[Keys.DWELL_MS] = next.dwellClickMs
             prefs[Keys.LEFT_EYE_CLICK] = next.leftEyeClickEnabled
@@ -64,16 +83,33 @@ class GcPreferences(private val context: Context) {
             prefs[Keys.SWAP_EYES] = next.swapEyes
             prefs[Keys.BLINK_THRESHOLD] = next.blinkThreshold
             prefs[Keys.EDGE_SCROLL] = next.edgeScrollEnabled
+            prefs[Keys.CHEEK_PUFF_BACK] = next.cheekPuffBackEnabled
+            prefs[Keys.MOUTH_SHIFT_SCROLL] = next.mouthShiftScrollEnabled
+            prefs[Keys.JAW_OPEN_CLICK] = next.jawOpenClickEnabled
+            prefs[Keys.BROW_UP_RECENTER] = next.browUpRecenterEnabled
         }
     }
 
-    suspend fun saveCalibration(model: GazeCalibrationModel?) {
+    suspend fun saveCalibration(model: GazeCalibrationModel?, profile: FaceProfile? = null) {
         context.gcDataStore.edit { prefs ->
             if (model == null) {
                 prefs.remove(Keys.CALIBRATION)
             } else {
                 prefs[Keys.CALIBRATION] = model.serialize()
             }
+            if (profile != null) {
+                prefs[Keys.FACE_PROFILE] = profile.serialize()
+            }
+            // Fresh calibration resets auto-calibration drift bias
+            prefs[Keys.AUTO_BIAS_X] = 0f
+            prefs[Keys.AUTO_BIAS_Y] = 0f
+        }
+    }
+
+    suspend fun saveAutoBias(biasX: Float, biasY: Float) {
+        context.gcDataStore.edit { prefs ->
+            prefs[Keys.AUTO_BIAS_X] = biasX
+            prefs[Keys.AUTO_BIAS_Y] = biasY
         }
     }
 
@@ -82,7 +118,11 @@ class GcPreferences(private val context: Context) {
         cursorSizeDp = prefs[Keys.CURSOR_SIZE] ?: 26f,
         cursorAlpha = prefs[Keys.CURSOR_ALPHA] ?: 0.92f,
         cursorSpeed = prefs[Keys.CURSOR_SPEED] ?: 1.4f,
-        smoothingStrength = prefs[Keys.SMOOTHING] ?: 0.55f,
+        smoothingStrength = prefs[Keys.SMOOTHING] ?: 0.72f,
+        deadzonePx = prefs[Keys.DEADZONE] ?: 22f,
+        targetSnapEnabled = prefs[Keys.TARGET_SNAP] ?: true,
+        snapRadiusDp = prefs[Keys.SNAP_RADIUS] ?: 42f,
+        autoCalibrateEnabled = prefs[Keys.AUTO_CAL] ?: true,
         dwellClickEnabled = prefs[Keys.DWELL_ENABLED] ?: false,
         dwellClickMs = prefs[Keys.DWELL_MS] ?: 1800L,
         leftEyeClickEnabled = prefs[Keys.LEFT_EYE_CLICK] ?: true,
@@ -90,5 +130,9 @@ class GcPreferences(private val context: Context) {
         swapEyes = prefs[Keys.SWAP_EYES] ?: false,
         blinkThreshold = prefs[Keys.BLINK_THRESHOLD] ?: 0.55f,
         edgeScrollEnabled = prefs[Keys.EDGE_SCROLL] ?: false,
+        cheekPuffBackEnabled = prefs[Keys.CHEEK_PUFF_BACK] ?: true,
+        mouthShiftScrollEnabled = prefs[Keys.MOUTH_SHIFT_SCROLL] ?: true,
+        jawOpenClickEnabled = prefs[Keys.JAW_OPEN_CLICK] ?: false,
+        browUpRecenterEnabled = prefs[Keys.BROW_UP_RECENTER] ?: false,
     )
 }

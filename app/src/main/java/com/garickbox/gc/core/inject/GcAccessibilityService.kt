@@ -22,6 +22,7 @@ import com.garickbox.gc.core.overlay.OverlayRenderer
 import com.garickbox.gc.core.service.GcForegroundService
 import com.garickbox.gc.feature.mode1.TouchpadControlSource
 import com.garickbox.gc.feature.mode2.GazeControlSource
+import com.garickbox.gc.feature.mode2.TargetSnapper
 import com.garickbox.gc.feature.mode3.ExternalStubControlSource
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -35,9 +36,11 @@ import kotlinx.coroutines.launch
 
 /**
  * Core accessibility execution engine hardened against crashes:
- * Every framework boundary (WindowManager, dispatchGesture, node traversal, FGS, coroutines)
- * is guarded so an unexpected Android 13-16 runtime error never unbinds the service or flips
- * the system Accessibility toggle OFF.
+ *  - Every framework boundary is guarded so Android 13-16 runtime errors never unbind the service
+ *  - Event-driven TargetSnapper cache (throttled >= 450 ms, never polled per camera frame)
+ *  - Supports ControlCommand.Back (GLOBAL_ACTION_BACK) and ControlCommand.SnapTarget
+ *  - Feeds snapped-target click feedback into ImplicitCalibrator for silent auto-calibration
+ *  - Explicit () -> Unit Runnable typing for mainHandler.post / postDelayed
  */
 class GcAccessibilityService : AccessibilityService() {
 
@@ -52,11 +55,13 @@ class GcAccessibilityService : AccessibilityService() {
     private var preferences: GcPreferences? = null
     private var overlayRenderer: OverlayRenderer? = null
     private var modeRegistry: ModeRegistry? = null
+    private val targetSnapper = TargetSnapper()
 
     private var activeSource: ControlSource? = null
     private var currentConfig = ModeConfig()
     private var dragModeActive = false
     private var dragAnchor: CursorPoint? = null
+    private var lastTargetScanMs = 0L
 
     private var touchpadSource: TouchpadControlSource? = null
     private var gazeSource: GazeControlSource? = null
@@ -73,7 +78,7 @@ class GcAccessibilityService : AccessibilityService() {
             preferences = prefs
             overlayRenderer = OverlayRenderer(this, wm)
             touchpadSource = TouchpadControlSource(this, wm)
-            gazeSource = GazeControlSource(this, wm, prefs)
+            gazeSource = GazeControlSource(this, wm, prefs, targetSnapper)
 
             modeRegistry = ModeRegistry().apply {
                 register(touchpadSource!!)
@@ -92,6 +97,9 @@ class GcAccessibilityService : AccessibilityService() {
                         GcForegroundService.startSafe(this@GcAccessibilityService, wantsCamera)
                         switchActiveSource(cfg.activeModeId)
                     }
+                    if (cfg.activeModeId == "mode2_gaze" && cfg.targetSnapEnabled && _isOverlayActive.value) {
+                        scheduleTargetRefresh(force = true)
+                    }
                 }
             }
             _lastStatusMessage.value = "Сервис готов"
@@ -102,11 +110,36 @@ class GcAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Intentionally lightweight — no heavy node scanning on every system event
+        if (!_isOverlayActive.value || currentConfig.activeModeId != "mode2_gaze" || !currentConfig.targetSnapEnabled) {
+            return
+        }
+        val type = event?.eventType ?: return
+        val force = type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (force ||
+            type == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            scheduleTargetRefresh(force = force)
+        }
+    }
+
+    private fun scheduleTargetRefresh(force: Boolean) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastTargetScanMs < TARGET_SCAN_THROTTLE_MS) return
+        lastTargetScanMs = now
+        val renderer = overlayRenderer ?: return
+        val bounds = renderer.screenBounds()
+        runCatching {
+            val root = rootInActiveWindow
+            targetSnapper.refreshFromRoot(root, bounds.width(), bounds.height())
+        }.onFailure { e ->
+            Log.w(TAG, "TargetSnapper refresh failed: ${e.message}")
+        }
     }
 
     override fun onInterrupt() {
-        mainHandler.post { stopControl() }
+        val stop: () -> Unit = { stopControl() }
+        mainHandler.post(stop)
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -136,6 +169,9 @@ class GcAccessibilityService : AccessibilityService() {
             renderer.attach(currentConfig)
             switchActiveSource(targetMode)
             _isOverlayActive.value = true
+            if (targetMode == "mode2_gaze" && currentConfig.targetSnapEnabled) {
+                scheduleTargetRefresh(force = true)
+            }
             _lastStatusMessage.value = "Активно: ${activeSource?.title ?: targetMode}"
         }.onFailure { e ->
             Log.e(TAG, "startControl failed", e)
@@ -148,8 +184,10 @@ class GcAccessibilityService : AccessibilityService() {
         activeSource = null
         dragModeActive = false
         dragAnchor = null
+        targetSnapper.clear()
         runCatching {
             overlayRenderer?.setDragMode(false)
+            overlayRenderer?.setSnapTarget(null)
             overlayRenderer?.setTintMode("normal")
             overlayRenderer?.setDwellProgress(0f)
             overlayRenderer?.detach()
@@ -163,8 +201,13 @@ class GcAccessibilityService : AccessibilityService() {
         gazeSource?.reloadCalibration()
     }
 
+    fun resetAutoBiasIfActive() {
+        gazeSource?.resetAutoBias()
+    }
+
     private fun switchActiveSource(modeId: String) {
         runCatching { activeSource?.stop() }
+        overlayRenderer?.setSnapTarget(null)
         overlayRenderer?.setTintMode("normal")
         overlayRenderer?.setDwellProgress(0f)
         val reg = modeRegistry ?: return
@@ -172,7 +215,8 @@ class GcAccessibilityService : AccessibilityService() {
         activeSource = next
         runCatching {
             next.start(serviceScope, currentConfig) { cmd ->
-                mainHandler.post { handleCommand(cmd) }
+                val runCmd: () -> Unit = { handleCommand(cmd) }
+                mainHandler.post(runCmd)
             }
             _lastStatusMessage.value = "Режим: ${next.title}"
         }.onFailure { e ->
@@ -193,6 +237,8 @@ class GcAccessibilityService : AccessibilityService() {
                     renderer.setDwellProgress(cmd.progress)
                 is ControlCommand.CursorTint ->
                     renderer.setTintMode(cmd.tint)
+                is ControlCommand.SnapTarget ->
+                    renderer.setSnapTarget(cmd.rect)
                 ControlCommand.Click -> {
                     val pt = renderer.currentPoint
                     if (dragModeActive) {
@@ -207,16 +253,24 @@ class GcAccessibilityService : AccessibilityService() {
                             renderer.setDragMode(false)
                         }
                     } else {
+                        if (currentConfig.activeModeId == "mode2_gaze") {
+                            gazeSource?.onTargetClicked(gazeSource?.currentSnappedRect())
+                        }
                         performTapWithHiding(pt, 65L)
                     }
                 }
                 ControlCommand.DoubleClick -> {
                     val pt = renderer.currentPoint
                     performTapWithHiding(pt, 55L)
-                    mainHandler.postDelayed({ performTapWithHiding(pt, 55L) }, 140L)
+                    val secondTap: () -> Unit = { performTapWithHiding(pt, 55L) }
+                    mainHandler.postDelayed(secondTap, 140L)
                 }
                 ControlCommand.LongClick -> {
                     performTapWithHiding(renderer.currentPoint, 650L)
+                }
+                ControlCommand.Back -> {
+                    performGlobalAction(GLOBAL_ACTION_BACK)
+                    _lastStatusMessage.value = "Жест: Назад"
                 }
                 is ControlCommand.Swipe ->
                     performSwipe(cmd.from, cmd.to, cmd.durationMs)
@@ -241,7 +295,7 @@ class GcAccessibilityService : AccessibilityService() {
     private fun performTapWithHiding(pt: CursorPoint, durationMs: Long) {
         val hidPad = touchpadSource?.temporarilyHideIfCovering(pt) == true
         val hidGaze = gazeSource?.temporarilyHideIfCovering(pt) == true
-        val restoreAll = {
+        val restoreAll: () -> Unit = {
             if (hidPad) touchpadSource?.restoreVisibility()
             if (hidGaze) gazeSource?.restoreVisibility()
         }
@@ -338,11 +392,12 @@ class GcAccessibilityService : AccessibilityService() {
             val hit = findClickableNodeAt(child, x, y, depth + 1)
             if (hit != null) return hit
         }
-        return if (node.isClickable) node else null
+        return if (node.isClickable || node.isCheckable) node else null
     }
 
     companion object {
         private const val TAG = "GcAccessibility"
+        private const val TARGET_SCAN_THROTTLE_MS = 450L
 
         @Volatile
         var instance: GcAccessibilityService? = null

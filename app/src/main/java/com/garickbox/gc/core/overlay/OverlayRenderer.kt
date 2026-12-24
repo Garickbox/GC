@@ -11,11 +11,13 @@ import android.view.WindowManager
 import com.garickbox.gc.core.control.OneEuroFilter
 import com.garickbox.gc.core.model.CursorPoint
 import com.garickbox.gc.core.model.ModeConfig
+import com.garickbox.gc.core.model.SnapRect
+import kotlin.math.hypot
 
 /**
  * Renders the virtual cursor in a full-screen TYPE_ACCESSIBILITY_OVERLAY window
- * with FLAG_NOT_TOUCHABLE so touches always pass through to underlying apps.
- * Uses real physical display bounds to keep coordinates 1:1 with dispatchGesture().
+ * with FLAG_NOT_TOUCHABLE so touches pass through cleanly.
+ * Applies OneEuroFilter + deadzone + max-step clamp so eye tracking stays calm and steady.
  */
 class OverlayRenderer(
     private val context: Context,
@@ -29,6 +31,10 @@ class OverlayRenderer(
 
     private var rawX = 500f
     private var rawY = 900f
+    private var anchorX = 500f
+    private var anchorY = 900f
+    private var deadzonePx = 0f
+
     var currentPoint = CursorPoint(rawX, rawY)
         private set
 
@@ -56,6 +62,8 @@ class OverlayRenderer(
         val bounds = screenBounds()
         rawX = bounds.width() * 0.5f
         rawY = bounds.height() * 0.5f
+        anchorX = rawX
+        anchorY = rawY
         currentPoint = CursorPoint(rawX, rawY)
 
         val view = CursorView(context).apply {
@@ -96,11 +104,12 @@ class OverlayRenderer(
                 v.cursorAlpha = config.cursorAlpha
             }
             val s = config.smoothingStrength.coerceIn(0f, 1f).toDouble()
-            val cutoff = 3.0 - s * 2.2
+            val cutoff = 2.6 - s * 2.15 // at 0.72 -> ~1.05 Hz, very steady
             filterX.minCutoff = cutoff
             filterY.minCutoff = cutoff
-            filterX.beta = 0.06 - s * 0.042
+            filterX.beta = 0.045 - s * 0.036
             filterY.beta = filterX.beta
+            deadzonePx = if (config.activeModeId == "mode2_gaze") config.deadzonePx else 0f
         }
     }
 
@@ -108,14 +117,14 @@ class OverlayRenderer(
         val bounds = screenBounds()
         rawX = (rawX + dx * speed).coerceIn(0f, bounds.width().toFloat())
         rawY = (rawY + dy * speed).coerceIn(0f, bounds.height().toFloat())
-        applyFilteredPosition()
+        applyFilteredPosition(useDeadzone = false, clampJump = false)
     }
 
     fun moveTo(x: Float, y: Float) {
         val bounds = screenBounds()
         rawX = x.coerceIn(0f, bounds.width().toFloat())
         rawY = y.coerceIn(0f, bounds.height().toFloat())
-        applyFilteredPosition()
+        applyFilteredPosition(useDeadzone = true, clampJump = true)
     }
 
     fun setDwellProgress(progress: Float) {
@@ -130,10 +139,39 @@ class OverlayRenderer(
         cursorView?.tintMode = tint
     }
 
-    private fun applyFilteredPosition() {
+    fun setSnapTarget(rect: SnapRect?) {
+        cursorView?.snappedRect = rect
+    }
+
+    private fun applyFilteredPosition(useDeadzone: Boolean, clampJump: Boolean) {
         val now = System.nanoTime()
-        val fx = filterX.filter(rawX.toDouble(), now).toFloat()
-        val fy = filterY.filter(rawY.toDouble(), now).toFloat()
+        var fx = filterX.filter(rawX.toDouble(), now).toFloat()
+        var fy = filterY.filter(rawY.toDouble(), now).toFloat()
+
+        if (clampJump) {
+            val dist = hypot(fx - currentPoint.x, fy - currentPoint.y)
+            val maxStep = 260f
+            if (dist > maxStep) {
+                val k = maxStep / dist
+                fx = currentPoint.x + (fx - currentPoint.x) * k
+                fy = currentPoint.y + (fy - currentPoint.y) * k
+            }
+        }
+
+        if (useDeadzone && deadzonePx > 1f) {
+            val d = hypot(fx - anchorX, fy - anchorY)
+            if (d < deadzonePx) {
+                fx = anchorX
+                fy = anchorY
+            } else {
+                anchorX = fx
+                anchorY = fy
+            }
+        } else {
+            anchorX = fx
+            anchorY = fy
+        }
+
         currentPoint = CursorPoint(fx, fy)
         cursorView?.let { v ->
             v.cursorX = fx
@@ -143,9 +181,7 @@ class OverlayRenderer(
 
     fun detach() {
         if (!isAttached) return
-        cursorView?.let { v ->
-            runCatching { windowManager.removeView(v) }
-        }
+        cursorView?.let { v -> runCatching { windowManager.removeView(v) } }
         cursorView = null
         isAttached = false
         filterX.reset()

@@ -35,9 +35,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.garickbox.gc.core.model.CalibrationPair
+import com.garickbox.gc.core.model.FaceProfile
 import com.garickbox.gc.core.model.GazeCalibrationModel
 import com.garickbox.gc.core.model.GazeSample
 import com.garickbox.gc.core.model.GazeTrackerState
@@ -59,15 +62,13 @@ import kotlinx.coroutines.delay
 
 private enum class CalPhase { COLLECTING, REVIEW }
 
-/**
- * 20-point adaptive eye calibration with automatic 2-second lock-on per point.
- * - Waits until camera sees an open eye (no tap required!)
- * - Warm-up first 600 ms ignored, last 1400 ms median-averaged (blinks skipped)
- * - Flags outlier/disputed points after fit so the user can recalibrate only weak points
- */
+private const val HOLD_TO_LOCK_MS = 2000L
+private const val TICK_MS = 50L
+private const val LIVE_MODEL_MIN_POINTS = 5
+
 @Composable
 fun CalibrationScreen(
-    onSave: (GazeCalibrationModel) -> Unit,
+    onSave: (GazeCalibrationModel, FaceProfile?) -> Unit,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -75,311 +76,526 @@ fun CalibrationScreen(
     val haptic = LocalHapticFeedback.current
     val tracker = remember { MediaPipeGazeTracker.shared(context) }
     val status by tracker.status.collectAsState()
+    val latestSample by tracker.latestSample.collectAsState()
+
+    val screenDims = remember(context) {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            b.width().toFloat() to b.height().toFloat()
+        } else {
+            val dm = context.resources.displayMetrics
+            dm.widthPixels.toFloat() to dm.heightPixels.toFloat()
+        }
+    }
+    val screenW = screenDims.first.coerceAtLeast(720f)
+    val screenH = screenDims.second.coerceAtLeast(1280f)
 
     val grid = remember { GazeCalibrator.defaultGrid20() }
-    val screenSize = remember { readRealScreenSize(context) }
-    val widthPx = screenSize.first.toFloat()
-    val heightPx = screenSize.second.toFloat()
-
-    // Stores the latest recorded CalibrationPair per grid index (0..19)
-    val pairs = remember {
-        mutableStateListOf<CalibrationPair?>().apply {
-            repeat(grid.size) { add(null) }
-        }
-    }
-
-    var phase by remember { mutableStateOf(CalPhase.COLLECTING) }
-    var queue by remember { mutableStateOf((grid.indices).toList()) }
+    val pairs = remember { mutableStateListOf<CalibrationPair>() }
+    val queue = remember { mutableStateListOf<Int>() }
     var queuePos by remember { mutableIntStateOf(0) }
-    var lockProgress by remember { mutableFloatStateOf(0f) }
-    var isEyeLocked by remember { mutableStateOf(false) }
+    var phase by remember { mutableStateOf(CalPhase.COLLECTING) }
     var report by remember { mutableStateOf<CalibrationFitReport?>(null) }
+    var liveModel by remember { mutableStateOf<GazeCalibrationModel?>(null) }
+    var liveTestEnabled by remember { mutableStateOf(false) }
 
-    val frameBuffer = remember { mutableListOf<GazeSample>() }
-    val recentSample = remember { mutableStateOf<GazeSample?>(null) }
+    var holdProgress by remember { mutableFloatStateOf(0f) }
+    var lockArmed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        queue.clear()
+        queue.addAll(grid.indices)
+        queuePos = 0
+    }
 
     DisposableEffect(Unit) {
-        val prevKeepOn = view.keepScreenOn
-        view.keepScreenOn = true
-        tracker.acquire("calibration_screen") { sample ->
-            recentSample.value = sample
-        }
-        onDispose {
-            tracker.release("calibration_screen")
-            view.keepScreenOn = prevKeepOn
-        }
+        tracker.acquire("calibration_screen") { }
+        onDispose { tracker.release("calibration_screen") }
     }
 
-    // Automatic 2.0-second lock-on loop for the active calibration target
-    LaunchedEffect(phase, queue, queuePos) {
-        if (phase != CalPhase.COLLECTING) return@LaunchedEffect
-        val targetIdx = queue.getOrNull(queuePos) ?: run {
-            val valid = pairs.filterNotNull()
-            report = GazeCalibrator.fitAndEvaluate(valid)
-            phase = CalPhase.REVIEW
-            return@LaunchedEffect
-        }
+    val activeIdx = queue.getOrNull(queuePos)
+    val activePoint = activeIdx?.let { grid[it] }
 
-        frameBuffer.clear()
-        lockProgress = 0f
-        isEyeLocked = false
-        var accumulatedMs = 0L
-        val totalMs = 2000L
-        val warmUpMs = 600L
-        val stepMs = 50L
-        var lastSeenNs = 0L
+    // Stability-gated auto-capture loop: holds 2.0s once eyes are open & steady
+    LaunchedEffect(phase, activeIdx, queuePos) {
+        if (phase != CalPhase.COLLECTING || activeIdx == null) return@LaunchedEffect
+        holdProgress = 0f
+        lockArmed = false
+        var lockedMs = 0L
+        val buffer = ArrayList<GazeSample>(60)
 
-        // Short pause between jumps so eyes arrive comfortably
-        delay(220L)
+        while (lockedMs < HOLD_TO_LOCK_MS) {
+            val s = tracker.latestSample.value
+            val st = tracker.status.value
+            val eyesOpen = s != null &&
+                st.state == GazeTrackerState.TRACKING &&
+                s.leftBlinkScore < 0.42f &&
+                s.rightBlinkScore < 0.42f
+            val stableEnough = st.stability >= 0.30f || lockedMs < 500L
 
-        while (accumulatedMs < totalMs) {
-            delay(stepMs)
-            val s = recentSample.value
-            val isFresh = s != null && (System.nanoTime() - s.timestampNs) < 350_000_000L
-            val eyesOpen = isFresh && s != null && s.leftBlinkScore < 0.45f && s.rightBlinkScore < 0.45f
-            if (isFresh && eyesOpen && s != null) {
-                isEyeLocked = true
-                accumulatedMs += stepMs
-                if (accumulatedMs >= warmUpMs && s.timestampNs != lastSeenNs) {
-                    lastSeenNs = s.timestampNs
-                    frameBuffer.add(s)
-                }
-                lockProgress = (accumulatedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
-            } else {
-                isEyeLocked = false
-                // Decay gently instead of resetting to zero on a quick blink
-                accumulatedMs = (accumulatedMs - 25L).coerceAtLeast(0L)
-                lockProgress = (accumulatedMs.toFloat() / totalMs.toFloat()).coerceIn(0f, 1f)
+            if (eyesOpen && stableEnough && s != null) {
+                lockArmed = true
+                lockedMs += TICK_MS
+                buffer.add(s)
+                if (buffer.size > 48) buffer.removeAt(0)
+                holdProgress = (lockedMs.toFloat() / HOLD_TO_LOCK_MS).coerceIn(0f, 1f)
+            } else if (!eyesOpen) {
+                lockedMs = (lockedMs - TICK_MS * 2).coerceAtLeast(0L)
+                holdProgress = (lockedMs.toFloat() / HOLD_TO_LOCK_MS).coerceIn(0f, 1f)
+                lockArmed = false
             }
+            delay(TICK_MS)
         }
 
-        val median = GazeCalibrator.medianSample(frameBuffer) ?: recentSample.value
-        if (median != null) {
-            val pt = grid[targetIdx]
-            pairs[targetIdx] = CalibrationPair(
-                sample = median,
-                targetX = pt.first * widthPx,
-                targetY = pt.second * heightPx,
-                normX = pt.first,
-                normY = pt.second,
+        val med = GazeCalibrator.trimmedMedianSample(buffer) ?: tracker.latestSample.value
+        if (med != null) {
+            val (nx, ny) = grid[activeIdx]
+            val newPair = CalibrationPair(
+                sample = med,
+                targetX = nx * screenW,
+                targetY = ny * screenH,
+                normX = nx,
+                normY = ny,
             )
-            runCatching { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+            val existingPos = pairs.indexOfFirst { it.normX == nx && it.normY == ny }
+            if (existingPos >= 0) {
+                pairs[existingPos] = newPair
+            } else {
+                pairs.add(newPair)
+            }
+            runCatching { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+            // Refit live online cursor immediately after >= 5 collected points
+            if (pairs.size >= LIVE_MODEL_MIN_POINTS) {
+                liveModel = GazeCalibrator.fit(pairs.toList(), lambda = 0.08)
+            }
         }
 
         if (queuePos + 1 < queue.size) {
             queuePos += 1
         } else {
-            val valid = pairs.filterNotNull()
-            report = GazeCalibrator.fitAndEvaluate(valid)
+            val fit = GazeCalibrator.fitAndEvaluate(pairs.toList(), lambda = 0.08, minPoints = 8)
+            report = fit
+            liveModel = fit?.model ?: liveModel
+            liveTestEnabled = false
             phase = CalPhase.REVIEW
+        }
+    }
+
+    // Distance label based on inter-ocular outer span
+    val distanceInfo = remember(status.eyeSpan) {
+        when {
+            status.eyeSpan <= 0.01f -> "—" to Color(0xFF94A3B8)
+            status.eyeSpan < 0.16f -> "Далеко" to Color(0xFFFBBF24)
+            status.eyeSpan > 0.36f -> "Близко" to Color(0xFFFBBF24)
+            else -> "Норма" to Color(0xFF34D399)
+        }
+    }
+
+    val livePredNorm = remember(latestSample, liveModel) {
+        val m = liveModel
+        val s = latestSample
+        if (m != null && s != null && status.state == GazeTrackerState.TRACKING) {
+            val pt = m.map(s)
+            Offset(
+                (pt.x / screenW).coerceIn(0.02f, 0.98f),
+                (pt.y / screenH).coerceIn(0.02f, 0.98f),
+            )
+        } else {
+            null
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF050811)),
+            .background(Color(0xFF050A14)),
     ) {
-        if (phase == CalPhase.COLLECTING) {
-            val activeIdx = queue.getOrNull(queuePos) ?: 0
-            val currentPt = grid[activeIdx]
+        val viewW = view.width.toFloat().coerceAtLeast(1f)
+        val viewH = view.height.toFloat().coerceAtLeast(1f)
 
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                // Draw subtle ghost dots showing progress across all 20 positions
-                grid.forEachIndexed { idx, pt ->
-                    val cx = pt.first * size.width
-                    val cy = pt.second * size.height
-                    val done = pairs[idx] != null && idx != activeIdx
-                    val c = if (done) Color(0x5534D399) else Color(0x2694A3B8)
-                    drawCircle(color = c, radius = if (done) 8f else 5f, center = Offset(cx, cy))
+        // Full-screen target dots, live online gaze cursor & review error arrow vectors
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            if (phase == CalPhase.COLLECTING && activePoint != null) {
+                // Completed dots in muted emerald
+                for (p in pairs) {
+                    drawCircle(
+                        color = Color(0x5534D399),
+                        radius = 8.dp.toPx(),
+                        center = Offset(p.normX * w, p.normY * h),
+                    )
                 }
 
-                // Active target dot + 2-second lock-on progress ring
-                val center = Offset(currentPt.first * size.width, currentPt.second * size.height)
-                val ringRadius = 56f
-                val ringColor = if (isEyeLocked) Color(0xFF34D399) else Color(0xFFFBBF24)
-                drawCircle(Color(0x2238BDF8), radius = ringRadius + 10f, center = center)
-                drawCircle(Color(0x33334155), radius = ringRadius, center = center, style = Stroke(width = 7f))
+                val targetCx = activePoint.first * w
+                val targetCy = activePoint.second * h
+
+                // Live online gaze prediction crosshair + dashed error line (after >= 5 points)
+                if (livePredNorm != null) {
+                    val gx = livePredNorm.x * w
+                    val gy = livePredNorm.y * h
+                    drawLine(
+                        color = Color(0x9938BDF8),
+                        start = Offset(targetCx, targetCy),
+                        end = Offset(gx, gy),
+                        strokeWidth = 2.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+                    )
+                    val cr = 12.dp.toPx()
+                    drawCircle(
+                        color = Color(0x6638BDF8),
+                        radius = cr,
+                        center = Offset(gx, gy),
+                        style = Stroke(width = 2.dp.toPx()),
+                    )
+                    drawLine(Color(0xCC7DD3FC), Offset(gx - cr - 5f, gy), Offset(gx + cr + 5f, gy), 1.5.dp.toPx())
+                    drawLine(Color(0xCC7DD3FC), Offset(gx, gy - cr - 5f), Offset(gx, gy + cr + 5f), 1.5.dp.toPx())
+                }
+
+                // Active target dot + lock-on progress ring
+                val dotColor = if (lockArmed) Color(0xFF34D399) else Color(0xFFFBBF24)
+                val ringRadius = 30.dp.toPx()
+                drawCircle(
+                    color = dotColor.copy(alpha = 0.22f),
+                    radius = ringRadius,
+                    center = Offset(targetCx, targetCy),
+                )
                 drawArc(
-                    color = ringColor,
+                    color = dotColor,
                     startAngle = -90f,
-                    sweepAngle = lockProgress * 360f,
+                    sweepAngle = holdProgress * 360f,
                     useCenter = false,
-                    topLeft = Offset(center.x - ringRadius, center.y - ringRadius),
-                    size = Size(ringRadius * 2f, ringRadius * 2f),
-                    style = Stroke(width = 9f, cap = StrokeCap.Round),
+                    topLeft = Offset(targetCx - ringRadius, targetCy - ringRadius),
+                    size = Size(ringRadius * 2, ringRadius * 2),
+                    style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
                 )
-                drawCircle(if (isEyeLocked) Color(0xFF38BDF8) else Color(0xFFFBBF24), radius = 18f, center = center)
-                drawCircle(Color.White, radius = 6f, center = center)
-            }
-
-            // Compact top/center HUD card inside safe area
-            Column(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .safeDrawingPadding()
-                    .padding(20.dp)
-                    .background(Color(0xB8090D16), RoundedCornerShape(16.dp))
-                    .padding(horizontal = 18.dp, vertical = 12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                val passLabel = if (queue.size < grid.size) "Докалибровка спорных" else "Калибровка"
-                Text(
-                    text = "$passLabel · ${queuePos + 1} / ${queue.size}",
+                drawCircle(
                     color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp,
+                    radius = 9.dp.toPx(),
+                    center = Offset(targetCx, targetCy),
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                val hintText = when {
-                    status.state == GazeTrackerState.ERROR -> status.message
-                    !isEyeLocked -> "Смотри на точку — жду захват глаз камерой…"
-                    else -> "Держи взгляд! Фиксация: ${(lockProgress * 100).toInt()}%"
-                }
-                Text(
-                    text = hintText,
-                    color = if (status.state == GazeTrackerState.ERROR) Color(0xFFF87171)
-                    else if (isEyeLocked) Color(0xFF6EE7B7)
-                    else Color(0xFFFCD34D),
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
+                drawCircle(
+                    color = dotColor,
+                    radius = 4.dp.toPx(),
+                    center = Offset(targetCx, targetCy),
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(onClick = onCancel) {
-                    Text("Отмена")
-                }
-            }
-        } else {
-            // REVIEW & DISPUTED-POINT RECALIBRATION SCREEN
-            val r = report
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                if (r != null) {
-                    grid.forEachIndexed { idx, pt ->
-                        val cx = pt.first * size.width
-                        val cy = pt.second * size.height
-                        val flagged = idx in r.flaggedIndices
-                        val color = if (flagged) Color(0xFFF97316) else Color(0xFF34D399)
-                        drawCircle(color.copy(alpha = 0.25f), radius = if (flagged) 38f else 20f, center = Offset(cx, cy))
-                        drawCircle(color, radius = if (flagged) 14f else 9f, center = Offset(cx, cy))
+            } else if (phase == CalPhase.REVIEW) {
+                val rep = report
+                pairs.forEachIndexed { idx, p ->
+                    val tx = p.normX * w
+                    val ty = p.normY * h
+                    val flagged = rep?.flaggedIndices?.contains(idx) == true
+                    val color = if (flagged) Color(0xFFF43F5E) else Color(0xFF34D399)
+                    // Error arrow vector from target -> predicted
+                    rep?.predictedPoints?.getOrNull(idx)?.let { pred ->
+                        val px = (pred.x / screenW).coerceIn(0.01f, 0.99f) * w
+                        val py = (pred.y / screenH).coerceIn(0.01f, 0.99f) * h
+                        drawLine(
+                            color = color.copy(alpha = 0.72f),
+                            start = Offset(tx, ty),
+                            end = Offset(px, py),
+                            strokeWidth = if (flagged) 3.dp.toPx() else 1.8.dp.toPx(),
+                        )
+                        drawCircle(
+                            color = color.copy(alpha = 0.55f),
+                            radius = 4.dp.toPx(),
+                            center = Offset(px, py),
+                        )
+                    }
+                    drawCircle(
+                        color = color,
+                        radius = if (flagged) 13.dp.toPx() else 8.dp.toPx(),
+                        center = Offset(tx, ty),
+                    )
+                    if (flagged) {
+                        drawCircle(
+                            color = Color.White,
+                            radius = 5.dp.toPx(),
+                            center = Offset(tx, ty),
+                        )
                     }
                 }
+
+                // Optional free-roam Live Test cursor before saving
+                if (liveTestEnabled && livePredNorm != null && viewW > 0f && viewH > 0f) {
+                    val lx = livePredNorm.x * w
+                    val ly = livePredNorm.y * h
+                    drawCircle(Color(0x5538BDF8), 22.dp.toPx(), Offset(lx, ly))
+                    drawCircle(Color(0xFF38BDF8), 22.dp.toPx(), Offset(lx, ly), style = Stroke(3.dp.toPx()))
+                    drawCircle(Color.White, 5.dp.toPx(), Offset(lx, ly))
+                }
+            }
+        }
+
+        // Top compact telemetry & live schematic diagram of BOTH eyes
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .safeDrawingPadding()
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+                .fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(Color(0xCC0F172A), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                EyeSchematicDiagram(
+                    sample = latestSample,
+                    isTracking = status.state == GazeTrackerState.TRACKING,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .weight(1f),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = if (phase == CalPhase.COLLECTING) {
+                            "Точка ${queuePos + 1} / ${queue.size}"
+                        } else {
+                            "Проверка точности"
+                        },
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        text = "Дистанция: ${distanceInfo.first}",
+                        color = distanceInfo.second,
+                        fontSize = 11.sp,
+                    )
+                    Text(
+                        text = "Стабильность: ${(status.stability * 100).toInt()}%",
+                        color = if (status.stability >= 0.5f) Color(0xFF34D399) else Color(0xFFFBBF24),
+                        fontSize = 11.sp,
+                    )
+                }
             }
 
+            if (phase == CalPhase.COLLECTING) {
+                Text(
+                    text = when {
+                        status.state == GazeTrackerState.ERROR -> status.message
+                        status.state != GazeTrackerState.TRACKING -> "Смотри в камеру — ищу глаза…"
+                        !lockArmed -> "Зафиксируй взгляд на светящейся точке"
+                        pairs.size >= LIVE_MODEL_MIN_POINTS -> "Голубой прицел — онлайн-фокус. Держи 2 сек…"
+                        else -> "Отлично! Держи взгляд 2 сек…"
+                    },
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .background(Color(0xAA0F172A), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                )
+            }
+        }
+
+        // Bottom review panel
+        if (phase == CalPhase.REVIEW) {
+            val rep = report
+            val flaggedCount = rep?.flaggedIndices?.size ?: 0
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xEC0F172A)),
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .safeDrawingPadding()
                     .padding(20.dp)
                     .fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xEB0F172A)),
             ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    if (r == null) {
-                        Text("Недостаточно чистых данных", color = Color(0xFFF87171), fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "Калибровка (${pairs.size} точек)",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                    )
+                    if (rep != null) {
                         Text(
-                            "Проверь освещение и положение лица перед фронтальной камерой.",
+                            text = "Ср. ошибка: ${rep.avgErrorPx.toInt()} px · Медиана: ${rep.medianErrorPx.toInt()} px",
+                            color = Color(0xFF7DD3FC),
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                        )
+                        Text(
+                            text = if (flaggedCount > 0) {
+                                "Стрелки показывают сдвиг (цель → прогноз). Красных спорных точек: $flaggedCount."
+                            } else {
+                                "Отлично! Все точки легли ровно, спорных выбросов нет."
+                            },
                             color = Color(0xFFCBD5E1),
                             fontSize = 12.sp,
                             textAlign = TextAlign.Center,
                         )
-                        Button(onClick = {
-                            for (i in pairs.indices) pairs[i] = null
-                            queue = (grid.indices).toList()
-                            queuePos = 0
-                            phase = CalPhase.COLLECTING
-                        }) {
-                            Text("Повторить (20 точек)")
-                        }
-                        OutlinedButton(onClick = onCancel) { Text("Отмена") }
                     } else {
-                        val flaggedCount = r.flaggedIndices.size
                         Text(
-                            text = if (flaggedCount == 0) "Отличная калибровка!" else "Найдено спорных точек: $flaggedCount",
-                            color = if (flaggedCount == 0) Color(0xFF34D399) else Color(0xFFFB923C),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp,
-                        )
-                        Text(
-                            text = "20 точек · средняя ошибка ~${r.avgErrorPx.toInt()} px · медиана ~${r.medianErrorPx.toInt()} px\n" +
-                                "Зелёные — точные, оранжевые — стоит переснять.",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 12.sp,
+                            text = "Недостаточно чистых данных. Попробуй при лучшем свете.",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 13.sp,
                             textAlign = TextAlign.Center,
                         )
+                    }
 
-                        if (flaggedCount > 0) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { liveTestEnabled = !liveTestEnabled },
+                        ) {
+                            Text(if (liveTestEnabled) "Скрыть тест" else "Живой тест")
+                        }
+                        if (rep != null) {
                             Button(
                                 onClick = {
-                                    queue = r.flaggedIndices
-                                    queuePos = 0
-                                    phase = CalPhase.COLLECTING
+                                    val profile = GazeCalibrator.buildFaceProfile(pairs.toList())
+                                    onSave(rep.model, profile)
                                 },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFFF97316),
-                                    contentColor = Color(0xFF04101E),
-                                ),
-                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
                             ) {
-                                Text("Перекалибровать спорные ($flaggedCount)", fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        Button(
-                            onClick = { onSave(r.model) },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color(0xFF38BDF8),
-                                contentColor = Color(0xFF04101E),
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Сохранить калибровку", fontWeight = FontWeight.Bold)
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    for (i in pairs.indices) pairs[i] = null
-                                    queue = (grid.indices).toList()
-                                    queuePos = 0
-                                    phase = CalPhase.COLLECTING
-                                },
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text("Заново (20)", fontSize = 12.sp)
-                            }
-                            OutlinedButton(
-                                onClick = onCancel,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text("Отмена", fontSize = 12.sp)
+                                Text("Сохранить", color = Color(0xFF052E16), fontWeight = FontWeight.Bold)
                             }
                         }
                     }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (flaggedCount > 0) {
+                            Button(
+                                onClick = {
+                                    queue.clear()
+                                    queue.addAll(rep!!.flaggedIndices)
+                                    queuePos = 0
+                                    liveTestEnabled = false
+                                    phase = CalPhase.COLLECTING
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF59E0B)),
+                            ) {
+                                Text(
+                                    "Перекалибровать ($flaggedCount)",
+                                    color = Color(0xFF0F172A),
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pairs.clear()
+                                liveModel = null
+                                liveTestEnabled = false
+                                queue.clear()
+                                queue.addAll(grid.indices)
+                                queuePos = 0
+                                phase = CalPhase.COLLECTING
+                            },
+                        ) {
+                            Text("Заново")
+                        }
+                    }
                 }
+            }
+        }
+
+        // Cancel button pinned cleanly in bottom bar
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .safeDrawingPadding()
+                .padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedButton(onClick = onCancel) {
+                Text("Отмена")
             }
         }
     }
 }
 
-private fun readRealScreenSize(context: Context): Pair<Int, Int> {
-    return runCatching {
-        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val b = wm.currentWindowMetrics.bounds
-            b.width() to b.height()
-        } else {
-            val dm = context.resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
+/**
+ * Compact live schematic of BOTH eyes (outline, center crosshair, live iris dot, gaze vector)
+ * plus a central head-pose vector arrow and L/R blink threshold bars.
+ */
+@Composable
+private fun EyeSchematicDiagram(
+    sample: GazeSample?,
+    isTracking: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val cy = h * 0.44f
+        val eyeW = (w * 0.24f).coerceIn(28f, 92f)
+        val eyeH = (h * 0.46f).coerceIn(14f, 44f)
+        val lCx = w * 0.21f
+        val rCx = w * 0.57f
+        val headCx = w * 0.85f
+
+        val baseColor = if (isTracking) Color(0xFF38BDF8) else Color(0xFF475569)
+        val irisColor = if (isTracking) Color(0xFF34D399) else Color(0xFF64748B)
+
+        fun drawEye(cx: Float, ix: Float, iy: Float, blink: Float) {
+            val openScale = (1f - blink * 0.85f).coerceIn(0.16f, 1f)
+            val eh = eyeH * openScale
+            drawOval(
+                color = baseColor.copy(alpha = 0.22f),
+                topLeft = Offset(cx - eyeW * 0.5f, cy - eh * 0.5f),
+                size = Size(eyeW, eh),
+            )
+            drawOval(
+                color = if (blink > 0.55f) Color(0xFFF59E0B) else baseColor,
+                topLeft = Offset(cx - eyeW * 0.5f, cy - eh * 0.5f),
+                size = Size(eyeW, eh),
+                style = Stroke(width = 1.6.dp.toPx()),
+            )
+            // Crosshair at eye center
+            drawLine(Color(0x5594A3B8), Offset(cx - 4f, cy), Offset(cx + 4f, cy), 1f)
+            drawLine(Color(0x5594A3B8), Offset(cx, cy - 4f), Offset(cx, cy + 4f), 1f)
+            // Iris dot + gaze vector arrow
+            val dx = (ix.coerceIn(-0.9f, 0.9f)) * (eyeW * 0.34f)
+            val dy = (iy.coerceIn(-0.7f, 0.7f)) * (eyeH * 0.60f)
+            val irisPos = Offset(cx + dx, cy + dy)
+            drawLine(irisColor.copy(alpha = 0.8f), Offset(cx, cy), irisPos, 1.8.dp.toPx())
+            drawCircle(irisColor, 4.dp.toPx(), irisPos)
+            // Blink bar under eye with 55% threshold marker
+            val barTop = h * 0.84f
+            val barW = eyeW * 0.9f
+            val barLeft = cx - barW * 0.5f
+            drawRoundRect(
+                color = Color(0xFF1E293B),
+                topLeft = Offset(barLeft, barTop),
+                size = Size(barW, 4.dp.toPx()),
+                cornerRadius = CornerRadius(2.dp.toPx()),
+            )
+            val fillW = barW * blink.coerceIn(0f, 1f)
+            drawRoundRect(
+                color = if (blink >= 0.55f) Color(0xFFF43F5E) else Color(0xFF38BDF8),
+                topLeft = Offset(barLeft, barTop),
+                size = Size(fillW, 4.dp.toPx()),
+                cornerRadius = CornerRadius(2.dp.toPx()),
+            )
+            val thX = barLeft + barW * 0.55f
+            drawLine(Color.White.copy(alpha = 0.75f), Offset(thX, barTop - 2f), Offset(thX, barTop + 6.dp.toPx()), 1.2f)
         }
-    }.getOrElse {
-        val dm = context.resources.displayMetrics
-        dm.widthPixels.coerceAtLeast(720) to dm.heightPixels.coerceAtLeast(1280)
+
+        val lx = sample?.leftIrisX ?: 0f
+        val ly = sample?.leftIrisY ?: 0f
+        val rx = sample?.rightIrisX ?: 0f
+        val ry = sample?.rightIrisY ?: 0f
+        drawEye(lCx, lx, ly, sample?.leftBlinkScore ?: 0f)
+        drawEye(rCx, rx, ry, sample?.rightBlinkScore ?: 0f)
+
+        // Head-pose vector dial (yaw/pitch)
+        val dialR = (h * 0.34f).coerceIn(10f, 22f)
+        drawCircle(Color(0xFF334155), dialR, Offset(headCx, cy), style = Stroke(1.4.dp.toPx()))
+        val hy = (sample?.headYaw ?: 0f).coerceIn(-0.6f, 0.6f)
+        val hp = (sample?.headPitch ?: 0f).coerceIn(-0.6f, 0.6f)
+        val tip = Offset(headCx + hy * dialR * 1.4f, cy + hp * dialR * 1.4f)
+        drawLine(Color(0xFFFBBF24), Offset(headCx, cy), tip, 2.dp.toPx(), cap = StrokeCap.Round)
+        drawCircle(Color(0xFFFBBF24), 2.5.dp.toPx(), tip)
     }
 }

@@ -5,6 +5,19 @@ data class CursorPoint(
     val y: Float,
 )
 
+data class SnapRect(
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int,
+) {
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+    val width: Int get() = (right - left).coerceAtLeast(0)
+    val height: Int get() = (bottom - top).coerceAtLeast(0)
+    val area: Long get() = width.toLong() * height.toLong()
+}
+
 enum class ScrollDirection {
     UP,
     DOWN,
@@ -26,16 +39,20 @@ data class GazeStatusSnapshot(
     val message: String = "Камера не запущена",
     val leftBlink: Float = 0f,
     val rightBlink: Float = 0f,
+    val eyeSpan: Float = 0f,
+    val stability: Float = 0f,
 )
 
 sealed interface ControlCommand {
     data class MoveDelta(val dx: Float, val dy: Float) : ControlCommand
     data class MoveTo(val x: Float, val y: Float) : ControlCommand
     data class DwellProgress(val progress: Float) : ControlCommand
-    data class CursorTint(val tint: String) : ControlCommand // "normal", "drag", "paused", "wink", "long"
+    data class CursorTint(val tint: String) : ControlCommand // normal, drag, paused, wink, long, lost
+    data class SnapTarget(val rect: SnapRect?) : ControlCommand
     data object Click : ControlCommand
     data object DoubleClick : ControlCommand
     data object LongClick : ControlCommand
+    data object Back : ControlCommand
     data class Swipe(
         val from: CursorPoint,
         val to: CursorPoint,
@@ -51,29 +68,48 @@ data class ModeConfig(
     val cursorSizeDp: Float = 26f,
     val cursorAlpha: Float = 0.92f,
     val cursorSpeed: Float = 1.4f,
-    val smoothingStrength: Float = 0.55f, // 0 = crisp, 1 = extra smooth
+    val smoothingStrength: Float = 0.72f, // stronger default stability for eye tracking
+    val deadzonePx: Float = 22f,
+    val targetSnapEnabled: Boolean = true,
+    val snapRadiusDp: Float = 42f,
+    val autoCalibrateEnabled: Boolean = true,
     val dwellClickEnabled: Boolean = false,
     val dwellClickMs: Long = 1800L,
     val leftEyeClickEnabled: Boolean = true,
     val rightEyePauseEnabled: Boolean = true,
     val swapEyes: Boolean = false,
-    val blinkThreshold: Float = 0.55f, // 0.35..0.80
+    val blinkThreshold: Float = 0.55f,
     val edgeScrollEnabled: Boolean = false,
+    // Native MediaPipe Face Blendshapes gestures (zero extra CV cost)
+    val cheekPuffBackEnabled: Boolean = true,
+    val mouthShiftScrollEnabled: Boolean = true,
+    val jawOpenClickEnabled: Boolean = false,
+    val browUpRecenterEnabled: Boolean = false,
 )
 
 /**
- * Raw observation produced by Mode 2 (MediaPipe Face Landmarker).
- * irisX/irisY are normalized eye-center offsets (-1..1).
- * headYaw/headPitch are radians or normalized head pose angles (-1..1).
- * leftBlinkScore/rightBlinkScore are MediaPipe eyeBlinkLeft/Right blendshape scores (0..1).
+ * Rich observation from MediaPipe Face Landmarker.
+ * Both irisX and irisY are normalized by EYE WIDTH (never open-eyelid height!)
+ * and roll-compensated so squinting or tilting your head doesn't explode Y.
  */
 data class GazeSample(
     val irisX: Float,
     val irisY: Float,
+    val leftIrisX: Float = irisX,
+    val leftIrisY: Float = irisY,
+    val rightIrisX: Float = irisX,
+    val rightIrisY: Float = irisY,
     val headYaw: Float = 0f,
     val headPitch: Float = 0f,
+    val headRoll: Float = 0f,
+    val eyeSpan: Float = 0.24f, // inter-ocular outer distance (proxy for camera distance)
     val leftBlinkScore: Float = 0f,
     val rightBlinkScore: Float = 0f,
+    val jawOpenScore: Float = 0f,
+    val cheekPuffScore: Float = 0f,
+    val mouthLeftScore: Float = 0f,
+    val mouthRightScore: Float = 0f,
+    val browInnerUpScore: Float = 0f,
     val leftEyeClosed: Boolean = false,
     val rightEyeClosed: Boolean = false,
     val timestampNs: Long = System.nanoTime(),
@@ -88,9 +124,33 @@ data class CalibrationPair(
 )
 
 /**
- * 8-weight quadratic ridge regression model per axis:
- * [1, irisX, irisY, headYaw, headPitch, irisX^2, irisY^2, irisX*irisY]
- * Captures edge curvature accurately when fitted on 20+ calibration points.
+ * Saved personal 3D face reference captured during calibration.
+ * Helps reject background faces, warn on large posture shifts, and hold position on brief loss.
+ */
+data class FaceProfile(
+    val baseEyeSpan: Float = 0.24f,
+    val baseYaw: Float = 0f,
+    val basePitch: Float = 0f,
+    val baseRoll: Float = 0f,
+) {
+    fun serialize(): String = "$baseEyeSpan;$baseYaw;$basePitch;$baseRoll"
+
+    companion object {
+        fun deserialize(raw: String?): FaceProfile? {
+            if (raw.isNullOrBlank()) return null
+            return runCatching {
+                val p = raw.split(";")
+                if (p.size != 4) return null
+                FaceProfile(p[0].toFloat(), p[1].toFloat(), p[2].toFloat(), p[3].toFloat())
+            }.getOrNull()
+        }
+    }
+}
+
+/**
+ * Regularized linear regression model (5 weights per axis) + backward compatibility
+ * with older 8-weight records. Linear ridge regression avoids parabolic edge explosion
+ * under mobile webcam noise.
  */
 data class GazeCalibrationModel(
     val weightsX: DoubleArray,
@@ -141,14 +201,11 @@ data class GazeCalibrationModel(
     }
 
     companion object {
-        const val FEATURE_COUNT = 8
-
         fun deserialize(raw: String?): GazeCalibrationModel? {
             if (raw.isNullOrBlank()) return null
             return runCatching {
                 val parts = raw.split(";")
                 when (parts.size) {
-                    // Backward compatibility with v0.1 5-weight format
                     3 -> {
                         val count = parts[0].toInt()
                         val wx = parts[1].split(",").map { it.toDouble() }.toDoubleArray()

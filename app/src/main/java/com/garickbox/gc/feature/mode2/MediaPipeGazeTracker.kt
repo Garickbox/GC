@@ -33,17 +33,27 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Shared singleton on-device eye & head tracker using CameraX + MediaPipe Face Landmarker.
- * Uses reference-counted listeners so CalibrationScreen and GazeControlSource seamlessly
- * share one front-camera stream without ever double-opening hardware or crashing the app.
+ * Shared singleton on-device eye & face-expression tracker using CameraX + MediaPipe Face Landmarker.
+ *
+ * v0.3.0 stabilization upgrades:
+ *  - BOTH irisX and irisY are normalized by EYE WIDTH (never open-eyelid height, which explodes on blink/squint)
+ *  - Head roll compensation rotates eye-corner frame before computing iris offset
+ *  - Extracts native ARKit blendshapes (cheekPuff, mouthLeft/Right, jawOpen, browInnerUp) at zero extra CV cost
+ *  - Tracks inter-ocular eyeSpan (distance proxy) and rolling gaze stability score (0..1)
+ *  - Pre-blink freeze (blink > 0.34f) switches smoothly to the open eye before lid drop corrupts Y
  */
 class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleOwner {
 
@@ -56,6 +66,8 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
     private var analysisExecutor: ExecutorService? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var faceLandmarker: FaceLandmarker? = null
+
+    private val recentGaze = ArrayDeque<Pair<Float, Float>>(STABILITY_WINDOW + 2)
 
     @Volatile
     private var isRunning = false
@@ -101,6 +113,7 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         }
 
         isRunning = true
+        synchronized(recentGaze) { recentGaze.clear() }
         _status.value = GazeStatusSnapshot(
             state = GazeTrackerState.STARTING,
             message = "Запуск камеры и нейросети…",
@@ -208,11 +221,13 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         faceLandmarker = null
         runCatching { analysisExecutor?.shutdownNow() }
         analysisExecutor = null
-        mainHandler.post {
+        synchronized(recentGaze) { recentGaze.clear() }
+        val setCreated: () -> Unit = {
             if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 lifecycleRegistry.currentState = Lifecycle.State.CREATED
             }
         }
+        mainHandler.post(setCreated)
         _status.value = GazeStatusSnapshot(
             state = GazeTrackerState.IDLE,
             message = "Камера остановлена",
@@ -248,6 +263,7 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
     private fun handleResult(result: FaceLandmarkerResult) {
         val faces = result.faceLandmarks()
         if (faces.isEmpty()) {
+            synchronized(recentGaze) { recentGaze.clear() }
             _status.value = GazeStatusSnapshot(
                 state = GazeTrackerState.NO_FACE,
                 message = "Лицо не найдено — посмотри в камеру",
@@ -259,6 +275,11 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
 
         var leftBlink = 0f
         var rightBlink = 0f
+        var jawOpen = 0f
+        var cheekPuff = 0f
+        var mouthLeft = 0f
+        var mouthRight = 0f
+        var browInnerUp = 0f
         if (result.faceBlendshapes().isPresent) {
             val list = result.faceBlendshapes().get()
             if (list.isNotEmpty()) {
@@ -266,20 +287,39 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
                     when (cat.categoryName()) {
                         "eyeBlinkLeft" -> leftBlink = cat.score()
                         "eyeBlinkRight" -> rightBlink = cat.score()
+                        "jawOpen" -> jawOpen = cat.score()
+                        "cheekPuff" -> cheekPuff = cat.score()
+                        "mouthLeft" -> mouthLeft = cat.score()
+                        "mouthRight" -> mouthRight = cat.score()
+                        "browInnerUp" -> browInnerUp = cat.score()
                     }
                 }
             }
         }
 
-        val leftEye = computeIrisRatio(lm, outerIdx = 33, innerIdx = 133, topIdx = 159, bottomIdx = 145, irisIdx = 468)
-        val rightEye = computeIrisRatio(lm, outerIdx = 263, innerIdx = 362, topIdx = 386, bottomIdx = 374, irisIdx = 473)
+        // Inter-ocular outer distance (proxy for distance to front camera)
+        val lOut = lm[33]
+        val rOut = lm[263]
+        val eyeSpan = hypot(rOut.x() - lOut.x(), rOut.y() - lOut.y()).coerceIn(0.05f, 0.9f)
 
-        val leftClosing = leftBlink > 0.38f
-        val rightClosing = rightBlink > 0.38f
+        // Head roll in image plane for roll-invariant iris coordinate frame
+        val rollRad = atan2((rOut.y() - lOut.y()).toDouble(), (rOut.x() - lOut.x()).toDouble())
+        val cosR = cos(-rollRad).toFloat()
+        val sinR = sin(-rollRad).toFloat()
+
+        val leftEye = computeIrisRatioWidthNorm(lm, outerIdx = 33, innerIdx = 133, irisIdx = 468, cosR = cosR, sinR = sinR)
+        val rightEye = computeIrisRatioWidthNorm(lm, outerIdx = 263, innerIdx = 362, irisIdx = 473, cosR = cosR, sinR = sinR)
+
+        // Pre-blink freeze: switch to the open eye before eyelid drop bends irisY
+        val leftClosing = leftBlink > PRE_BLINK_THRESHOLD
+        val rightClosing = rightBlink > PRE_BLINK_THRESHOLD
         val (irisX, irisY) = when {
             leftClosing && !rightClosing -> rightEye
             rightClosing && !leftClosing -> leftEye
-            else -> Pair((leftEye.first + rightEye.first) * 0.5f, (leftEye.second + rightEye.second) * 0.5f)
+            else -> Pair(
+                (leftEye.first + rightEye.first) * 0.5f,
+                (leftEye.second + rightEye.second) * 0.5f,
+            )
         }
 
         var yaw = 0f
@@ -293,20 +333,33 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
             }
         } else {
             val nose = lm[1]
-            val eyeMidX = (lm[33].x() + lm[263].x()) * 0.5f
-            val eyeMidY = (lm[33].y() + lm[263].y()) * 0.5f
-            val faceW = abs(lm[263].x() - lm[33].x()).coerceAtLeast(0.05f)
+            val eyeMidX = (lOut.x() + rOut.x()) * 0.5f
+            val eyeMidY = (lOut.y() + rOut.y()) * 0.5f
+            val faceW = abs(rOut.x() - lOut.x()).coerceAtLeast(0.05f)
             yaw = ((nose.x() - eyeMidX) / faceW).coerceIn(-1f, 1f)
             pitch = ((nose.y() - eyeMidY) / faceW).coerceIn(-1f, 1f)
         }
 
+        val stability = updateStability(irisX, irisY)
+
         val sample = GazeSample(
             irisX = irisX,
             irisY = irisY,
+            leftIrisX = leftEye.first,
+            leftIrisY = leftEye.second,
+            rightIrisX = rightEye.first,
+            rightIrisY = rightEye.second,
             headYaw = yaw,
             headPitch = pitch,
+            headRoll = rollRad.toFloat().coerceIn(-1f, 1f),
+            eyeSpan = eyeSpan,
             leftBlinkScore = leftBlink,
             rightBlinkScore = rightBlink,
+            jawOpenScore = jawOpen,
+            cheekPuffScore = cheekPuff,
+            mouthLeftScore = mouthLeft,
+            mouthRightScore = mouthRight,
+            browInnerUpScore = browInnerUp,
             leftEyeClosed = leftBlink > 0.55f,
             rightEyeClosed = rightBlink > 0.55f,
             timestampNs = System.nanoTime(),
@@ -317,43 +370,73 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
             message = "Глаза отслеживаются",
             leftBlink = leftBlink,
             rightBlink = rightBlink,
+            eyeSpan = eyeSpan,
+            stability = stability,
         )
         listeners.values.forEach { cb ->
             runCatching { cb(sample) }
         }
     }
 
-    private fun computeIrisRatio(
+    /**
+     * Normalizes BOTH horizontal and vertical iris offsets by half the EYE WIDTH (never eyelid height)
+     * in a head-roll-compensated coordinate system.
+     */
+    private fun computeIrisRatioWidthNorm(
         lm: List<NormalizedLandmark>,
         outerIdx: Int,
         innerIdx: Int,
-        topIdx: Int,
-        bottomIdx: Int,
         irisIdx: Int,
+        cosR: Float,
+        sinR: Float,
     ): Pair<Float, Float> {
         val a = lm[outerIdx]
         val b = lm[innerIdx]
-        val t = lm[topIdx]
-        val bt = lm[bottomIdx]
         val iris = lm[irisIdx]
 
-        val minX = minOf(a.x(), b.x())
-        val maxX = maxOf(a.x(), b.x())
-        val w = (maxX - minX).coerceAtLeast(0.005f)
-        val cx = (minX + maxX) * 0.5f
+        val cx = (a.x() + b.x()) * 0.5f
+        val cy = (a.y() + b.y()) * 0.5f
+        val eyeWidth = hypot(b.x() - a.x(), b.y() - a.y()).coerceAtLeast(0.01f)
+        val halfW = eyeWidth * 0.5f
 
-        val minY = minOf(t.y(), bt.y())
-        val maxY = maxOf(t.y(), bt.y())
-        val h = (maxY - minY).coerceAtLeast(0.004f)
-        val cy = (minY + maxY) * 0.5f
+        val rawDx = iris.x() - cx
+        val rawDy = iris.y() - cy
+        val rotX = rawDx * cosR - rawDy * sinR
+        val rotY = rawDx * sinR + rawDy * cosR
 
-        val rx = ((iris.x() - cx) / (w * 0.5f)).coerceIn(-1.5f, 1.5f)
-        val ry = ((iris.y() - cy) / (h * 0.5f)).coerceIn(-1.5f, 1.5f)
+        val rx = (rotX / halfW).coerceIn(-1.2f, 1.2f)
+        val ry = (rotY / halfW).coerceIn(-0.9f, 0.9f)
         return rx to ry
+    }
+
+    private fun updateStability(ix: Float, iy: Float): Float = synchronized(recentGaze) {
+        if (recentGaze.size >= STABILITY_WINDOW) {
+            recentGaze.removeFirst()
+        }
+        recentGaze.addLast(ix to iy)
+        if (recentGaze.size < 4) return@synchronized 0.5f
+        var sumX = 0.0
+        var sumY = 0.0
+        for ((x, y) in recentGaze) {
+            sumX += x
+            sumY += y
+        }
+        val meanX = sumX / recentGaze.size
+        val meanY = sumY / recentGaze.size
+        var varSum = 0.0
+        for ((x, y) in recentGaze) {
+            val dx = x - meanX
+            val dy = y - meanY
+            varSum += dx * dx + dy * dy
+        }
+        val std = sqrt(varSum / recentGaze.size).toFloat()
+        (1f - (std / 0.14f)).coerceIn(0f, 1f)
     }
 
     companion object {
         private const val TAG = "MediaPipeGaze"
+        private const val PRE_BLINK_THRESHOLD = 0.34f
+        private const val STABILITY_WINDOW = 10
 
         @Volatile
         private var instance: MediaPipeGazeTracker? = null

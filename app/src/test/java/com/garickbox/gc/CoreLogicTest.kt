@@ -5,13 +5,17 @@ import com.garickbox.gc.core.control.ModeRegistry
 import com.garickbox.gc.core.control.OneEuroFilter
 import com.garickbox.gc.core.model.CalibrationPair
 import com.garickbox.gc.core.model.ControlCommand
+import com.garickbox.gc.core.model.FaceProfile
 import com.garickbox.gc.core.model.GazeCalibrationModel
 import com.garickbox.gc.core.model.GazeSample
 import com.garickbox.gc.core.model.ModeConfig
+import com.garickbox.gc.core.model.SnapRect
 import com.garickbox.gc.feature.mode2.GazeCalibrator
+import com.garickbox.gc.feature.mode2.ImplicitCalibrator
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
@@ -45,17 +49,18 @@ class CoreLogicTest {
     }
 
     @Test
-    fun gazeCalibratorFits20PointsAndFlagsOutlier() {
+    fun gazeCalibratorFitsLinearModelFlagsOutlierAndBuildsFaceProfile() {
         val grid = GazeCalibrator.defaultGrid20()
         assertEquals(20, grid.size)
         val pairs = grid.mapIndexed { idx, (nx, ny) ->
-            val bad = if (idx == 7) 0.85f else 0f // Inject one bad reading
+            val bad = if (idx == 7) 0.90f else 0f
             CalibrationPair(
                 sample = GazeSample(
                     irisX = nx * 2f - 1f + bad,
                     irisY = ny * 2f - 1f,
                     headYaw = 0f,
                     headPitch = 0f,
+                    eyeSpan = 0.25f,
                 ),
                 targetX = nx * 1080f,
                 targetY = ny * 2400f,
@@ -65,24 +70,61 @@ class CoreLogicTest {
         }
         val report = GazeCalibrator.fitAndEvaluate(pairs)
         assertNotNull(report)
-        assertTrue("Outlier index 7 should be flagged: ${report!!.flaggedIndices}", 7 in report.flaggedIndices)
-        val serialized = report.model.serialize()
-        val restored = GazeCalibrationModel.deserialize(serialized)
+        assertEquals(5, report!!.model.weightsX.size)
+        assertTrue("Outlier index 7 should be flagged: ${report.flaggedIndices}", 7 in report.flaggedIndices)
+        val restored = GazeCalibrationModel.deserialize(report.model.serialize())
         assertNotNull(restored)
         assertEquals(20, restored!!.pointCount)
+
+        val profile = GazeCalibrator.buildFaceProfile(pairs)
+        assertNotNull(profile)
+        val pRestored = FaceProfile.deserialize(profile!!.serialize())
+        assertNotNull(pRestored)
+        assertEquals(0.25f, pRestored!!.baseEyeSpan, 0.001f)
     }
 
     @Test
-    fun medianSampleRejectsBlinkSpike() {
+    fun backwardCompatibilityDeserializesLegacy8WeightModel() {
+        val legacy = "12;42.5;500,100,0,0,0,0,0,0;900,0,100,0,0,0,0,0"
+        val m = GazeCalibrationModel.deserialize(legacy)
+        assertNotNull(m)
+        assertEquals(8, m!!.weightsX.size)
+        val pt = m.map(GazeSample(1f, 2f))
+        assertEquals(600f, pt.x, 0.1f)
+        assertEquals(1100f, pt.y, 0.1f)
+    }
+
+    @Test
+    fun trimmedMedianRejectsBlinkSpikes() {
         val samples = listOf(
             GazeSample(0.10f, 0.20f),
             GazeSample(0.11f, 0.21f),
-            GazeSample(0.95f, 0.99f), // single spike
+            GazeSample(0.95f, 0.99f),
+            GazeSample(-0.80f, 0.90f),
             GazeSample(0.09f, 0.19f),
             GazeSample(0.10f, 0.20f),
+            GazeSample(0.10f, 0.20f),
+            GazeSample(0.11f, 0.20f),
         )
-        val m = GazeCalibrator.medianSample(samples)!!
+        val m = GazeCalibrator.trimmedMedianSample(samples)!!
         assertTrue(abs(m.irisX - 0.10f) < 0.02f)
         assertTrue(abs(m.irisY - 0.20f) < 0.02f)
+    }
+
+    @Test
+    fun implicitCalibratorNudgesDriftGentlyAndClamps() {
+        val ic = ImplicitCalibrator()
+        val target = SnapRect(400, 900, 600, 1000) // center (500, 950)
+        // First 5 hits should not nudge yet
+        repeat(5) {
+            assertNull(ic.recordSnappedClick(com.garickbox.gc.core.model.CursorPoint(450f, 950f), target))
+        }
+        // 6th consistent hit (+50 px drift right) should nudge biasX by +10 px (20%)
+        val updated = ic.recordSnappedClick(com.garickbox.gc.core.model.CursorPoint(450f, 950f), target)
+        assertNotNull(updated)
+        assertEquals(10f, updated!!.first, 0.5f)
+        assertEquals(0f, updated.second, 0.5f)
+        ic.reset()
+        assertEquals(0f, ic.biasX, 0.001f)
     }
 }

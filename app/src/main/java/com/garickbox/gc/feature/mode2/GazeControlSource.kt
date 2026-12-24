@@ -24,6 +24,7 @@ import com.garickbox.gc.core.model.GazeSample
 import com.garickbox.gc.core.model.GazeTrackerState
 import com.garickbox.gc.core.model.ModeConfig
 import com.garickbox.gc.core.model.ScrollDirection
+import com.garickbox.gc.core.model.SnapRect
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.firstOrNull
@@ -32,30 +33,36 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * Mode 2 (Gaze / Head-tracking) controller powered by MediaPipeGazeTracker.
+ * Mode 2 (Gaze + native MediaPipe Face Blendshapes) controller.
  *
  *  - Left eye close (150..740 ms): Tap (Click)
- *  - Left eye hold  (750..2200 ms): Long Click (rose ring indicator)
- *  - Both eyes blink together: ignored as natural blink
+ *  - Left eye hold  (750..2200 ms): Long Click (rose ring)
+ *  - Both eyes blink together: ignored
  *  - Right eye hold (>= 480 ms): Toggle Pause / Lock cursor (violet ring)
- *  - Cursor position freezes during a wink so it never slips off target
- *  - Optional Dwell-click and Screen-Edge Auto-Scroll
- *  - Compact floating mini-HUD (status dot, Pause, Click, Scroll, Close)
+ *  - Cheek puff (optional, default ON): System Back
+ *  - Mouth left/right (optional, default ON): Scroll Down / Up
+ *  - Jaw open (optional, default OFF): Backup Click
+ *  - Brow inner up (optional, default OFF): Quick Recenter
+ *  - Real target snapping (TargetSnapper) + glowing highlight box
+ *  - Silent background auto-calibration (ImplicitCalibrator) persisted in DataStore
+ *  - Brief face-loss hold (1.2 s) before switching cursor tint to gray "lost"
  */
 class GazeControlSource(
     private val context: Context,
     private val windowManager: WindowManager,
     private val preferences: GcPreferences,
+    private val targetSnapper: TargetSnapper,
 ) : ControlSource {
 
     override val id: String = "mode2_gaze"
     override val title: String = "Режим 2 · Взгляд (Камера)"
     override val description: String =
-        "MediaPipe трекинг глаз, 20+ точек калибровки, клик левым глазом, пауза правым."
+        "MediaPipe трекинг глаз: стабилизация, прилипание к кнопкам, автокалибровка и жесты лица."
     override val requiresCamera: Boolean = true
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tracker = MediaPipeGazeTracker.shared(context)
+    private val implicitCalibrator = ImplicitCalibrator()
 
     private var job: Job? = null
     private var statusJob: Job? = null
@@ -65,13 +72,26 @@ class GazeControlSource(
     private var sink: ((ControlCommand) -> Unit)? = null
 
     private var isPaused = false
+    private var lastSample: GazeSample? = null
+    private var lastAcceptedSample: GazeSample? = null
     private var lastMappedPoint: CursorPoint? = null
+    private var lastRawMappedPoint: CursorPoint? = null
+    private var lastSnappedRect: SnapRect? = null
+    private var lastFaceSeenMs = 0L
+
+    private var recenterOffsetX = 0f
+    private var recenterOffsetY = 0f
 
     private var leftDownMs = 0L
     private var leftLongNotified = false
 
     private var rightDownMs = 0L
     private var rightActionFired = false
+
+    private var lastCheekFireMs = 0L
+    private var lastMouthScrollMs = 0L
+    private var lastJawFireMs = 0L
+    private var lastBrowFireMs = 0L
 
     private var dwellAnchor: CursorPoint? = null
     private var dwellStartMs = 0L
@@ -92,6 +112,9 @@ class GazeControlSource(
         this.sink = sink
         this.activeScope = scope
         isPaused = false
+        recenterOffsetX = 0f
+        recenterOffsetY = 0f
+        lastFaceSeenMs = System.currentTimeMillis()
         resetGestures()
 
         job?.cancel()
@@ -99,28 +122,69 @@ class GazeControlSource(
 
         job = scope.launch {
             calibration = preferences.calibrationFlow.firstOrNull()
+            val (bx, by) = preferences.autoBiasFlow.firstOrNull() ?: (0f to 0f)
+            implicitCalibrator.setBias(bx, by)
         }
         statusJob = scope.launch {
             tracker.status.collect { snap ->
-                mainHandler.post { updateHudStatus(snap.state) }
+                val runUi: () -> Unit = {
+                    updateHudStatus(snap.state)
+                    if (snap.state == GazeTrackerState.NO_FACE) {
+                        val elapsed = System.currentTimeMillis() - lastFaceSeenMs
+                        if (elapsed >= FACE_LOSS_HOLD_MS && !isPaused) {
+                            sink(ControlCommand.CursorTint("lost"))
+                            sink(ControlCommand.SnapTarget(null))
+                            lastSnappedRect = null
+                        }
+                    }
+                }
+                mainHandler.post(runUi)
             }
         }
 
-        mainHandler.post { attachMiniHud() }
+        val attach: () -> Unit = { attachMiniHud() }
+        mainHandler.post(attach)
         tracker.acquire(OWNER_ID) { sample ->
-            mainHandler.post { processSample(sample) }
+            val runSample: () -> Unit = { processSample(sample) }
+            mainHandler.post(runSample)
         }
     }
 
     override fun updateConfig(config: ModeConfig) {
         this.config = config
+        if (!config.targetSnapEnabled && lastSnappedRect != null) {
+            lastSnappedRect = null
+            sink?.invoke(ControlCommand.SnapTarget(null))
+        }
     }
 
     fun reloadCalibration() {
         activeScope?.launch {
             calibration = preferences.calibrationFlow.firstOrNull()
+            val (bx, by) = preferences.autoBiasFlow.firstOrNull() ?: (0f to 0f)
+            implicitCalibrator.setBias(bx, by)
+            recenterOffsetX = 0f
+            recenterOffsetY = 0f
         }
     }
+
+    fun resetAutoBias() {
+        implicitCalibrator.reset()
+        recenterOffsetX = 0f
+        recenterOffsetY = 0f
+    }
+
+    /** Called by GcAccessibilityService when a click lands while snapped to a real UI target. */
+    fun onTargetClicked(target: SnapRect?) {
+        if (!config.autoCalibrateEnabled || target == null) return
+        val raw = lastRawMappedPoint ?: return
+        val updated = implicitCalibrator.recordSnappedClick(raw, target) ?: return
+        activeScope?.launch {
+            preferences.saveAutoBias(updated.first, updated.second)
+        }
+    }
+
+    fun currentSnappedRect(): SnapRect? = lastSnappedRect
 
     override fun stop() {
         tracker.release(OWNER_ID)
@@ -128,31 +192,33 @@ class GazeControlSource(
         statusJob?.cancel()
         job = null
         statusJob = null
-        activeScope = null
+        lastSnappedRect = null
+        sink?.invoke(ControlCommand.SnapTarget(null))
         sink?.invoke(ControlCommand.DwellProgress(0f))
         sink?.invoke(ControlCommand.CursorTint("normal"))
+        val detach: () -> Unit = { detachMiniHud() }
+        mainHandler.post(detach)
         sink = null
-        isPaused = false
         resetGestures()
-        mainHandler.post { detachMiniHud() }
     }
 
     fun temporarilyHideIfCovering(pt: CursorPoint): Boolean {
         val v = hudView ?: return false
-        if (v.visibility != View.VISIBLE) return false
-        val loc = IntArray(2)
-        v.getLocationOnScreen(loc)
-        val rect = Rect(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
-        if (!rect.contains(pt.x.toInt(), pt.y.toInt())) return false
-        v.visibility = View.INVISIBLE
-        temporarilyHidden = true
-        return true
+        val lp = hudLp ?: return false
+        val r = Rect(lp.x, lp.y, lp.x + v.width, lp.y + v.height)
+        if (r.contains(pt.x.toInt(), pt.y.toInt())) {
+            v.visibility = View.INVISIBLE
+            temporarilyHidden = true
+            return true
+        }
+        return false
     }
 
     fun restoreVisibility() {
-        if (!temporarilyHidden) return
-        temporarilyHidden = false
-        hudView?.visibility = View.VISIBLE
+        if (temporarilyHidden) {
+            hudView?.visibility = View.VISIBLE
+            temporarilyHidden = false
+        }
     }
 
     private fun resetGestures() {
@@ -161,37 +227,48 @@ class GazeControlSource(
         rightDownMs = 0L
         rightActionFired = false
         dwellAnchor = null
+        dwellStartMs = 0L
         dwellFired = false
-        edgeScrollEnterMs = 0L
         currentEdgeDir = null
+        edgeScrollEnterMs = 0L
+        lastAcceptedSample = null
+    }
+
+    private fun recenterToScreenMiddle() {
+        val model = calibration ?: return
+        val s = lastSample ?: return
+        val dm = context.resources.displayMetrics
+        val base = model.map(s)
+        val cx = dm.widthPixels * 0.5f
+        val cy = dm.heightPixels * 0.5f
+        recenterOffsetX = (cx - (base.x + implicitCalibrator.biasX)).coerceIn(-360f, 360f)
+        recenterOffsetY = (cy - (base.y + implicitCalibrator.biasY)).coerceIn(-460f, 460f)
+        lastSnappedRect = null
+        sink?.invoke(ControlCommand.SnapTarget(null))
+        sink?.invoke(ControlCommand.MoveTo(cx, cy))
     }
 
     private fun processSample(sample: GazeSample) {
         val out = sink ?: return
         val now = System.currentTimeMillis()
-        val dm = context.resources.displayMetrics
-        val closeTh = config.blinkThreshold.coerceIn(0.35f, 0.80f)
-        val openTh = (closeTh - 0.22f).coerceAtLeast(0.18f)
+        lastFaceSeenMs = now
+        lastSample = sample
 
-        val rawLeft = if (config.swapEyes) sample.rightBlinkScore else sample.leftBlinkScore
-        val rawRight = if (config.swapEyes) sample.leftBlinkScore else sample.rightBlinkScore
+        val thresh = config.blinkThreshold.coerceIn(0.35f, 0.78f)
+        val rawLeft = sample.leftBlinkScore >= thresh
+        val rawRight = sample.rightBlinkScore >= thresh
+        val clickClosed = if (config.swapEyes) rawRight else rawLeft
+        val pauseClosed = if (config.swapEyes) rawLeft else rawRight
+        val bothClosed = rawLeft && rawRight
 
-        val leftClosed = if (leftDownMs != 0L) rawLeft > openTh else rawLeft > closeTh
-        val rightClosed = if (rightDownMs != 0L) rawRight > openTh else rawRight > closeTh
-        val bothClosed = rawLeft > closeTh && rawRight > closeTh
-
-        if (config.rightEyePauseEnabled) {
-            if (rightClosed && !leftClosed) {
-                if (rightDownMs == 0L) {
-                    rightDownMs = now
-                    rightActionFired = false
-                } else if (!rightActionFired && now - rightDownMs >= 480L) {
-                    rightActionFired = true
-                    togglePause()
-                }
-            } else {
-                rightDownMs = 0L
+        // 1. Pause gesture (hold pause eye >= 480 ms)
+        if (config.rightEyePauseEnabled && pauseClosed && !bothClosed) {
+            if (rightDownMs == 0L) {
+                rightDownMs = now
                 rightActionFired = false
+            } else if (!rightActionFired && now - rightDownMs >= 480L) {
+                rightActionFired = true
+                togglePause()
             }
         } else {
             rightDownMs = 0L
@@ -199,73 +276,149 @@ class GazeControlSource(
         }
 
         if (isPaused) {
-            out(ControlCommand.DwellProgress(0f))
             out(ControlCommand.CursorTint("paused"))
             return
         }
 
-        if (bothClosed) {
-            leftDownMs = 0L
-            leftLongNotified = false
-            out(ControlCommand.DwellProgress(0f))
-            out(ControlCommand.CursorTint("normal"))
-            return
-        }
-
-        if (config.leftEyeClickEnabled) {
-            if (leftClosed) {
+        // 2. Click / Long-Click gesture (click eye alone)
+        if (config.leftEyeClickEnabled && !bothClosed) {
+            if (clickClosed) {
                 if (leftDownMs == 0L) {
                     leftDownMs = now
                     leftLongNotified = false
                     out(ControlCommand.CursorTint("wink"))
                 } else {
                     val held = now - leftDownMs
-                    val prog = (held.toFloat() / 750f).coerceIn(0f, 1f)
-                    out(ControlCommand.DwellProgress(prog))
                     if (held >= 750L && !leftLongNotified) {
                         leftLongNotified = true
                         out(ControlCommand.CursorTint("long"))
                     }
                 }
-                lastMappedPoint?.let { out(ControlCommand.MoveTo(it.x, it.y)) }
+                // Freeze cursor cleanly during wink so it doesn't drift off button
                 return
-            } else if (leftDownMs != 0L) {
-                val dur = now - leftDownMs
+            } else if (leftDownMs > 0L) {
+                val held = now - leftDownMs
                 leftDownMs = 0L
                 leftLongNotified = false
-                out(ControlCommand.DwellProgress(0f))
                 out(ControlCommand.CursorTint("normal"))
                 when {
-                    dur in 150L..740L -> {
-                        out(ControlCommand.Click)
-                        return
-                    }
-                    dur in 750L..2200L -> {
-                        out(ControlCommand.LongClick)
-                        return
-                    }
+                    held in 150L..740L -> out(ControlCommand.Click)
+                    held in 750L..2200L -> out(ControlCommand.LongClick)
+                }
+                return
+            }
+        } else if (bothClosed) {
+            // Natural blink — reset timers and freeze cursor briefly
+            leftDownMs = 0L
+            leftLongNotified = false
+            rightDownMs = 0L
+            rightActionFired = false
+            return
+        }
+
+        // 3. Native MediaPipe Face Blendshapes gestures
+        if (config.cheekPuffBackEnabled &&
+            sample.cheekPuffScore >= 0.42f &&
+            now - lastCheekFireMs >= 1150L
+        ) {
+            lastCheekFireMs = now
+            out(ControlCommand.Back)
+            return
+        }
+
+        if (config.mouthShiftScrollEnabled && now - lastMouthScrollMs >= 900L) {
+            when {
+                sample.mouthLeftScore >= 0.42f -> {
+                    lastMouthScrollMs = now
+                    out(ControlCommand.Scroll(ScrollDirection.DOWN))
+                    return
+                }
+                sample.mouthRightScore >= 0.42f -> {
+                    lastMouthScrollMs = now
+                    out(ControlCommand.Scroll(ScrollDirection.UP))
+                    return
                 }
             }
         }
 
-        val point = calibration?.map(sample) ?: CursorPoint(
-            x = ((0.5f - sample.irisX * 0.5f) * dm.widthPixels),
-            y = ((sample.irisY + 1f) * 0.5f) * dm.heightPixels,
-        )
-        val clamped = CursorPoint(
-            x = point.x.coerceIn(0f, dm.widthPixels.toFloat()),
-            y = point.y.coerceIn(0f, dm.heightPixels.toFloat()),
-        )
-        lastMappedPoint = clamped
-        out(ControlCommand.CursorTint("normal"))
-        out(ControlCommand.MoveTo(clamped.x, clamped.y))
+        if (config.jawOpenClickEnabled &&
+            sample.jawOpenScore >= 0.52f &&
+            now - lastJawFireMs >= 950L
+        ) {
+            lastJawFireMs = now
+            out(ControlCommand.Click)
+            return
+        }
 
+        if (config.browUpRecenterEnabled &&
+            sample.browInnerUpScore >= 0.58f &&
+            now - lastBrowFireMs >= 1500L
+        ) {
+            lastBrowFireMs = now
+            recenterToScreenMiddle()
+            return
+        }
+
+        // 4. Outlier gate on raw iris motion (prevents single bad webcam frame jump)
+        val prev = lastAcceptedSample
+        if (prev != null) {
+            val delta = hypot(sample.irisX - prev.irisX, sample.irisY - prev.irisY)
+            if (delta > OUTLIER_IRIS_DELTA) {
+                return
+            }
+        }
+        lastAcceptedSample = sample
+
+        // 5. Map eye + head pose to screen coordinates + bias + recenter
+        val dm = context.resources.displayMetrics
+        val model = calibration
+        val basePoint = if (model != null) {
+            model.map(sample)
+        } else {
+            val cx = dm.widthPixels * 0.5f
+            val cy = dm.heightPixels * 0.5f
+            CursorPoint(
+                x = cx + (sample.irisX * 0.65f + sample.headYaw * 0.85f) * dm.widthPixels * 0.7f,
+                y = cy + (sample.irisY * 0.90f + sample.headPitch * 0.85f) * dm.heightPixels * 0.55f,
+            )
+        }
+
+        val rawMapped = CursorPoint(
+            x = (basePoint.x + implicitCalibrator.biasX + recenterOffsetX)
+                .coerceIn(0f, dm.widthPixels.toFloat()),
+            y = (basePoint.y + implicitCalibrator.biasY + recenterOffsetY)
+                .coerceIn(0f, dm.heightPixels.toFloat()),
+        )
+        lastRawMappedPoint = rawMapped
+
+        // 6. Real UI Target Snapping
+        val snapTarget = if (config.targetSnapEnabled) {
+            targetSnapper.findBestSnap(rawMapped.x, rawMapped.y, config.snapRadiusDp * dm.density)
+        } else {
+            null
+        }
+        if (snapTarget != lastSnappedRect) {
+            lastSnappedRect = snapTarget
+            out(ControlCommand.SnapTarget(snapTarget))
+        }
+
+        val finalPoint = if (snapTarget != null) {
+            CursorPoint(snapTarget.centerX, snapTarget.centerY)
+        } else {
+            rawMapped
+        }
+        lastMappedPoint = finalPoint
+
+        out(ControlCommand.CursorTint("normal"))
+        out(ControlCommand.MoveTo(finalPoint.x, finalPoint.y))
+
+        // 7. Optional edge auto-scroll
         if (config.edgeScrollEnabled) {
             val topBand = dm.heightPixels * 0.07f
             val botBand = dm.heightPixels * 0.93f
             val desired = when {
-                clamped.y <= topBand -> ScrollDirection.UP
-                clamped.y >= botBand -> ScrollDirection.DOWN
+                finalPoint.y <= topBand -> ScrollDirection.UP
+                finalPoint.y >= botBand -> ScrollDirection.DOWN
                 else -> null
             }
             if (desired == null) {
@@ -280,11 +433,12 @@ class GazeControlSource(
             }
         }
 
+        // 8. Optional dwell click
         if (config.dwellClickEnabled) {
             val radiusPx = 42f * dm.density
             val anchor = dwellAnchor
-            if (anchor == null || hypot(clamped.x - anchor.x, clamped.y - anchor.y) > radiusPx) {
-                dwellAnchor = clamped
+            if (anchor == null || hypot(finalPoint.x - anchor.x, finalPoint.y - anchor.y) > radiusPx) {
+                dwellAnchor = finalPoint
                 dwellStartMs = now
                 dwellFired = false
                 out(ControlCommand.DwellProgress(0f))
@@ -307,6 +461,10 @@ class GazeControlSource(
         pauseBtn?.text = if (isPaused) "▶" else "⏸"
         sink?.invoke(ControlCommand.CursorTint(if (isPaused) "paused" else "normal"))
         sink?.invoke(ControlCommand.DwellProgress(0f))
+        if (isPaused) {
+            lastSnappedRect = null
+            sink?.invoke(ControlCommand.SnapTarget(null))
+        }
         updateHudStatus(if (isPaused) GazeTrackerState.PAUSED else tracker.status.value.state)
     }
 
@@ -354,6 +512,7 @@ class GazeControlSource(
 
         val pause = pillButton("⏸", "#334155") { togglePause() }
         pauseBtn = pause
+        val recenter = pillButton("⌖", "#1D4ED8") { recenterToScreenMiddle() }
         val click = pillButton("Клик", "#0EA5E9") { sink?.invoke(ControlCommand.Click) }
         val up = pillButton("▲", "#1E293B") { sink?.invoke(ControlCommand.Scroll(ScrollDirection.UP)) }
         val down = pillButton("▼", "#1E293B") { sink?.invoke(ControlCommand.Scroll(ScrollDirection.DOWN)) }
@@ -361,6 +520,7 @@ class GazeControlSource(
 
         row.addView(dot)
         row.addView(pause)
+        row.addView(recenter)
         row.addView(click)
         row.addView(up)
         row.addView(down)
@@ -445,5 +605,7 @@ class GazeControlSource(
 
     companion object {
         private const val OWNER_ID = "gaze_control_source"
+        private const val FACE_LOSS_HOLD_MS = 1200L
+        private const val OUTLIER_IRIS_DELTA = 0.38f
     }
 }

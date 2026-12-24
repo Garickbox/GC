@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.garickbox.gc.core.model.ModeConfig
+import kotlin.math.abs
 
 @Composable
 fun ControlDashboardScreen(
@@ -38,12 +39,15 @@ fun ControlDashboardScreen(
     statusMessage: String,
     calibrationPoints: Int?,
     calibrationErrorPx: Float?,
+    autoBiasX: Float,
+    autoBiasY: Float,
     gazeTrackerMessage: String,
     onSelectMode: (String) -> Unit,
     onToggleOverlay: () -> Unit,
     onUpdateConfig: ((ModeConfig) -> ModeConfig) -> Unit,
     onOpenOnboarding: () -> Unit,
     onOpenCalibration: () -> Unit,
+    onResetAutoBias: () -> Unit,
     onCameraGranted: () -> Unit,
 ) {
     val cameraLauncher = rememberLauncherForActivityResult(
@@ -60,8 +64,8 @@ fun ControlDashboardScreen(
         ),
         Triple(
             "mode2_gaze",
-            "Режим 2 · Взгляд (MediaPipe)",
-            "Трекинг глаз on-device: 20 точек калибровки (автозахват 2 сек), клик левым глазом, пауза правым.",
+            "Режим 2 · Взгляд + Жесты (v0.3.0)",
+            "Стабилизированный трекинг глаз MediaPipe, прилипание к кнопкам, автокалибровка и жесты лица.",
         ),
         Triple(
             "mode3_external",
@@ -85,7 +89,7 @@ fun ControlDashboardScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "GC Control",
+                    text = "GC Control v0.3",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -101,119 +105,149 @@ fun ControlDashboardScreen(
             }
         }
 
-        if (!isServiceConnected) {
+        // Main start/stop button
+        Button(
+            onClick = onToggleOverlay,
+            enabled = isServiceConnected,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (isOverlayActive) Color(0xFFEF4444) else Color(0xFF0EA5E9),
+            ),
+        ) {
+            Text(
+                text = when {
+                    !isServiceConnected -> "Включи сервис в разделе «Права»"
+                    isOverlayActive -> "Выключить управление"
+                    else -> "Включить управление"
+                },
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+        }
+
+        // Mode cards
+        for ((id, title, desc) in modes) {
+            val selected = config.activeModeId == id
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF3A1A1A)),
+                onClick = { onSelectMode(id) },
                 modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (selected) Color(0xFF16324A) else Color(0xFF111827),
+                ),
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Сервис специальных возможностей выключен", fontWeight = FontWeight.Bold, color = Color(0xFFFCA5A5))
-                    Text(
-                        "Без него Android не разрешит показать курсор и кликать. Нажми «Права», чтобы включить GC.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFFFECACA),
-                    )
-                    OutlinedButton(onClick = onOpenOnboarding) {
-                        Text("Открыть пошаговую настройку")
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(title, fontWeight = FontWeight.Bold, color = Color.White)
+                        if (selected) {
+                            Text("Активен", color = Color(0xFF34D399), style = MaterialTheme.typography.labelMedium)
+                        }
                     }
+                    Text(desc, style = MaterialTheme.typography.bodySmall, color = Color(0xFFCBD5E1))
                 }
             }
         }
 
-        Button(
-            onClick = {
-                if (config.activeModeId == "mode2_gaze" && !perms.cameraGranted && !isOverlayActive) {
-                    cameraLauncher.launch(Manifest.permission.CAMERA)
-                } else {
-                    onToggleOverlay()
-                }
-            },
-            enabled = isServiceConnected,
-            modifier = Modifier.fillMaxWidth(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (isOverlayActive) Color(0xFFEF4444) else Color(0xFF38BDF8),
-                contentColor = if (isOverlayActive) Color.White else Color(0xFF04101E),
-            ),
-        ) {
-            Text(
-                text = if (isOverlayActive) "Остановить курсор" else "Запустить курсор",
-                fontWeight = FontWeight.Bold,
-            )
-        }
-
-        // Mode switcher
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Режим управления", fontWeight = FontWeight.Bold, color = Color.White)
-                modes.forEach { (id, title, sub) ->
-                    val selected = config.activeModeId == id
-                    Card(
-                        onClick = {
-                            if (id == "mode2_gaze" && !perms.cameraGranted) {
-                                cameraLauncher.launch(Manifest.permission.CAMERA)
-                            }
-                            onSelectMode(id)
+        // Calibration & camera status (Mode 2)
+        if (config.activeModeId == "mode2_gaze") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1E2E)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Калибровка взгляда (20 точек)", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        text = if (calibrationPoints != null) {
+                            val errTxt = calibrationErrorPx?.takeIf { it > 0f }?.let { " · ср. ошибка ${it.toInt()} px" } ?: ""
+                            "Сохранено: $calibrationPoints точек$errTxt"
+                        } else {
+                            "Ещё не откалибровано — рекомендуется пройти 20 точек"
                         },
-                        colors = CardDefaults.cardColors(
-                            containerColor = if (selected) Color(0xFF0C2A44) else MaterialTheme.colorScheme.surfaceVariant,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (calibrationPoints != null) Color(0xFF34D399) else Color(0xFFFBBF24),
+                    )
+                    Text(
+                        text = "Статус трекера: $gazeTrackerMessage",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF94A3B8),
+                    )
+                    if (!perms.cameraGranted) {
+                        Button(
+                            onClick = { cameraLauncher.launch(Manifest.permission.CAMERA) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Выдать разрешение на камеру")
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenCalibration,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                        ) {
                             Text(
-                                text = (if (selected) "● " else "○ ") + title,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (selected) Color(0xFF7DD3FC) else Color.White,
-                            )
-                            Text(
-                                text = sub,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = if (calibrationPoints != null) {
+                                    "Перекалибровать взгляд (20 точек + схема)"
+                                } else {
+                                    "Калибровка взгляда (20 точек · авто 2 сек)"
+                                },
+                                fontWeight = FontWeight.Bold,
                             )
                         }
                     }
                 }
-                if (config.activeModeId == "mode2_gaze") {
-                    Text(
-                        text = "Камера: $gazeTrackerMessage",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF94A3B8),
-                    )
-                    Button(
-                        onClick = {
-                            if (!perms.cameraGranted) {
-                                cameraLauncher.launch(Manifest.permission.CAMERA)
-                            } else {
-                                onOpenCalibration()
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color(0xFF34D399),
-                            contentColor = Color(0xFF04101E),
-                        ),
+            }
+
+            // Target snapping + Auto-calibration card
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Прилипание к кнопкам и автокалибровка", fontWeight = FontWeight.Bold, color = Color.White)
+                    ToggleRow("Магнит к реальным кнопкам и ссылкам", config.targetSnapEnabled) { c ->
+                        onUpdateConfig { it.copy(targetSnapEnabled = c) }
+                    }
+                    if (config.targetSnapEnabled) {
+                        LabeledSlider(
+                            "Радиус прилипания",
+                            "${config.snapRadiusDp.toInt()} dp",
+                            config.snapRadiusDp,
+                            24f..72f,
+                        ) { v ->
+                            onUpdateConfig { it.copy(snapRadiusDp = v) }
+                        }
+                    }
+                    ToggleRow("Фоновая автокалибровка по кликам", config.autoCalibrateEnabled) { c ->
+                        onUpdateConfig { it.copy(autoCalibrateEnabled = c) }
+                    }
+                    val hasBias = abs(autoBiasX) >= 1f || abs(autoBiasY) >= 1f
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (calibrationPoints != null) {
-                                val err = calibrationErrorPx?.let { " · ~${it.toInt()} px" } ?: ""
-                                "Перекалибровать ($calibrationPoints точек$err)"
+                            text = if (hasBias) {
+                                "Автопоправка: ΔX=${autoBiasX.toInt()} px, ΔY=${autoBiasY.toInt()} px"
                             } else {
-                                "Калибровка взгляда (20 точек · авто 2 сек)"
+                                "Автопоправка: 0 px"
                             },
-                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF94A3B8),
                         )
+                        OutlinedButton(onClick = onResetAutoBias, enabled = hasBias) {
+                            Text("Сбросить")
+                        }
                     }
                 }
             }
-        }
 
-        // Eye gestures card (Mode 2)
-        if (config.activeModeId == "mode2_gaze") {
+            // Eye & native Face Blendshape gestures card
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Жесты глаз (Режим 2)", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Жесты глаз и лица (MediaPipe)", fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
-                        "Короткое закрытие левого = Клик · долгое (0.75 с) = Долгий клик · оба глаза вместе игнорируются как моргание.",
+                        "Короткое закрытие левого = Клик · долгое (0.75 с) = Долгий клик · оба глаза игнорируются · кнопка ⌖ на мини-панели центрирует курсор.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8),
                     )
@@ -225,6 +259,18 @@ fun ControlDashboardScreen(
                     }
                     ToggleRow("Поменять левый / правый глаз", config.swapEyes) { c ->
                         onUpdateConfig { it.copy(swapEyes = c) }
+                    }
+                    ToggleRow("Надуть щёки → Назад", config.cheekPuffBackEnabled) { c ->
+                        onUpdateConfig { it.copy(cheekPuffBackEnabled = c) }
+                    }
+                    ToggleRow("Рот влево/вправо → Скролл вниз/вверх", config.mouthShiftScrollEnabled) { c ->
+                        onUpdateConfig { it.copy(mouthShiftScrollEnabled = c) }
+                    }
+                    ToggleRow("Открыть рот → Клик (резерв)", config.jawOpenClickEnabled) { c ->
+                        onUpdateConfig { it.copy(jawOpenClickEnabled = c) }
+                    }
+                    ToggleRow("Поднять брови → Центрировать курсор", config.browUpRecenterEnabled) { c ->
+                        onUpdateConfig { it.copy(browUpRecenterEnabled = c) }
                     }
                     ToggleRow("Автоскролл взглядом у края экрана", config.edgeScrollEnabled) { c ->
                         onUpdateConfig { it.copy(edgeScrollEnabled = c) }
@@ -259,6 +305,9 @@ fun ControlDashboardScreen(
                 }
                 LabeledSlider("Сглаживание (One Euro)", "${(config.smoothingStrength * 100).toInt()}%", config.smoothingStrength, 0f..1f) { v ->
                     onUpdateConfig { it.copy(smoothingStrength = v) }
+                }
+                LabeledSlider("Мёртвая зона (анти-дрожь)", "${config.deadzonePx.toInt()} px", config.deadzonePx, 0f..44f) { v ->
+                    onUpdateConfig { it.copy(deadzonePx = v) }
                 }
                 if (config.dwellClickEnabled) {
                     LabeledSlider("Время dwell-клика", "${config.dwellClickMs} мс", config.dwellClickMs.toFloat(), 800f..3000f) { v ->

@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 val config by preferences.configFlow.collectAsState(initial = ModeConfig())
                 val calibration by preferences.calibrationFlow.collectAsState(initial = null)
+                val autoBias by preferences.autoBiasFlow.collectAsState(initial = 0f to 0f)
                 val connected by GcAccessibilityService.isConnected.collectAsState()
                 val overlayActive by GcAccessibilityService.isOverlayActive.collectAsState()
                 val statusMsg by GcAccessibilityService.lastStatusMessage.collectAsState()
@@ -92,6 +93,8 @@ class MainActivity : ComponentActivity() {
                             statusMessage = statusMsg,
                             calibrationPoints = calibration?.pointCount,
                             calibrationErrorPx = calibration?.avgErrorPx,
+                            autoBiasX = autoBias.first,
+                            autoBiasY = autoBias.second,
                             gazeTrackerMessage = gazeStatus.message,
                             onSelectMode = { modeId ->
                                 scope.launch {
@@ -123,13 +126,19 @@ class MainActivity : ComponentActivity() {
                                 }
                                 route = AppRoute.CALIBRATION
                             },
+                            onResetAutoBias = {
+                                scope.launch {
+                                    preferences.saveAutoBias(0f, 0f)
+                                    GcAccessibilityService.instance?.resetAutoBiasIfActive()
+                                }
+                            },
                             onCameraGranted = { perms = readPermissions() },
                         )
 
                         AppRoute.CALIBRATION -> CalibrationScreen(
-                            onSave = { model ->
+                            onSave = { model, profile ->
                                 scope.launch {
-                                    preferences.saveCalibration(model)
+                                    preferences.saveCalibration(model, profile)
                                     GcAccessibilityService.instance?.reloadCalibrationIfActive()
                                     route = AppRoute.DASHBOARD
                                 }
