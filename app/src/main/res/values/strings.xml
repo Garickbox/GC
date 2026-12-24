@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GC</string>
+    <string name="accessibility_service_description">Показывает виртуальный курсор поверх всех приложений и выполняет клики/прокрутку только по вашим командам (тачпад или взгляд). Данные не собираются и не отправляются в интернет.</string>
+    <string name="notif_channel_name">Активное управление курсором</string>
+    <string name="notif_title">GC — управление активно</string>
+    <string name="notif_stop">Остановить</string>
+</resources>
