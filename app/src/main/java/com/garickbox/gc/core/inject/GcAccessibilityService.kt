@@ -245,7 +245,7 @@ class GcAccessibilityService : AccessibilityService() {
             if (hidPad) touchpadSource?.restoreVisibility()
             if (hidGaze) gazeSource?.restoreVisibility()
         }
-        val exec = {
+        val exec: () -> Unit = {
             runCatching {
                 val path = Path().apply { moveTo(pt.x, pt.y) }
                 val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
