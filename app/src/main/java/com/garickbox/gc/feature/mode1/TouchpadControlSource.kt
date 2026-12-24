@@ -122,8 +122,7 @@ class TouchpadControlSource(
 
         // Relative trackpad zone
         val padArea = TextView(context).apply {
-            text = "Води пальцем здесь
-(тап = клик)"
+            text = "Води пальцем здесь\n(тап = клик)"
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#94A3B8"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
