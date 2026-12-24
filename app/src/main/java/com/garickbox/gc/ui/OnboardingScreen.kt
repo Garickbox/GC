@@ -39,7 +39,6 @@ data class PermissionSnapshot(
     val notificationsGranted: Boolean,
     val overlayGranted: Boolean,
     val batteryIgnored: Boolean,
-    val cameraGranted: Boolean,
 )
 
 @Composable
@@ -62,22 +61,21 @@ fun OnboardingScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "GC · Настройка разрешений",
+            text = "GC · Настройка (без камеры)",
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             color = Color.White,
         )
         Text(
-            text = "Вся обработка идёт строго на устройстве. Без облака и отправки данных.",
+            text = "Только гироскоп, акселерометр и кнопки громкости. Камера и интернет не используются.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        // Critical Android 13-15+ sideloaded APK blocker!
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !perms.accessibilityEnabled) {
             StepCard(
                 title = "Шаг 0 · Ограниченные настройки (Android 13–15+)",
-                description = "Для APK из GitHub система сначала блокирует переключатель Спец. возможностей. Открой «О приложении → ⋮ вверху → Разрешить ограниченные настройки».",
+                description = "Для APK из GitHub сначала нажми «О приложении → ⋮ вверху → Разрешить ограниченные настройки».",
                 ok = false,
                 actionText = "Открыть о приложении",
                 onAction = { openAppInfo(ctx) },
@@ -86,7 +84,7 @@ fun OnboardingScreen(
 
         StepCard(
             title = "1. Специальные возможности (обязательно)",
-            description = "Нужны для показа курсора (TYPE_ACCESSIBILITY_OVERLAY) и кликов через dispatchGesture() с fallback ACTION_CLICK.",
+            description = "Нужны для показа курсора, кликов, подсветки кнопок и перехвата кнопок громкости.",
             ok = perms.accessibilityEnabled,
             actionText = if (perms.accessibilityEnabled) "Включено" else "Открыть настройки",
             onAction = {
@@ -97,7 +95,7 @@ fun OnboardingScreen(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             StepCard(
                 title = "2. Уведомления (Android 13+)",
-                description = "Показывает статус активного управления и кнопку «Остановить».",
+                description = "Показывает активный статус и кнопку «Остановить».",
                 ok = perms.notificationsGranted,
                 actionText = if (perms.notificationsGranted) "Выдано" else "Разрешить",
                 onAction = { notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
@@ -106,7 +104,7 @@ fun OnboardingScreen(
 
         StepCard(
             title = "3. Поверх других приложений (опционально)",
-            description = "Обычно хватает TYPE_ACCESSIBILITY_OVERLAY, но на части OEM-прошивок полезен запасной доступ.",
+            description = "Обычно хватает спец. возможностей, но на части прошивок помогает как запасной доступ.",
             ok = perms.overlayGranted,
             actionText = if (perms.overlayGranted) "Выдано" else "Открыть",
             onAction = {
@@ -123,7 +121,7 @@ fun OnboardingScreen(
 
         StepCard(
             title = "4. Не ограничивать батарею (опционально)",
-            description = "Чтобы Xiaomi/Samsung/Honor не выгружали сервис курсора в фоне.",
+            description = "Чтобы система не выгружала сервис гироскопа в фоне.",
             ok = perms.batteryIgnored,
             actionText = if (perms.batteryIgnored) "Разрешено" else "Отключить ограничение",
             onAction = {
@@ -139,21 +137,14 @@ fun OnboardingScreen(
         )
 
         Spacer(Modifier.height(6.dp))
-
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            OutlinedButton(
-                onClick = onRefresh,
-                modifier = Modifier.weight(1f),
-            ) {
+            OutlinedButton(onClick = onRefresh, modifier = Modifier.weight(1f)) {
                 Text("Проверить")
             }
-            Button(
-                onClick = onContinue,
-                modifier = Modifier.weight(1f),
-            ) {
+            Button(onClick = onContinue, modifier = Modifier.weight(1f)) {
                 Text(if (perms.accessibilityEnabled) "К управлению" else "Открыть панель")
             }
         }
@@ -174,10 +165,7 @@ private fun StepCard(
             containerColor = if (ok) Color(0xFF0A2622) else MaterialTheme.colorScheme.surface,
         ),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = (if (ok) "✓ " else "○ ") + title,
@@ -190,9 +178,7 @@ private fun StepCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            OutlinedButton(onClick = onAction) {
-                Text(actionText)
-            }
+            OutlinedButton(onClick = onAction) { Text(actionText) }
         }
     }
 }

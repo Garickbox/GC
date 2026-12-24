@@ -1,4 +1,4 @@
-package com.garickbox.gc.feature.mode2
+package com.garickbox.gc.core.overlay
 
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityNodeInfo
@@ -8,7 +8,7 @@ import kotlin.math.max
 
 /**
  * Event-cached map of interactive on-screen UI targets (buttons, links, switches, inputs).
- * Refreshed strictly from Accessibility events (throttled) — NEVER polled per camera frame.
+ * Refreshed strictly from throttled Accessibility events — never polled.
  */
 class TargetSnapper {
 
@@ -19,8 +19,6 @@ class TargetSnapper {
         cachedTargets = emptyList()
     }
 
-    fun targetCount(): Int = cachedTargets.size
-
     fun refreshFromRoot(root: AccessibilityNodeInfo?, screenW: Int, screenH: Int) {
         if (root == null || screenW <= 0 || screenH <= 0) {
             cachedTargets = emptyList()
@@ -29,35 +27,19 @@ class TargetSnapper {
         val screenArea = screenW.toLong() * screenH.toLong()
         val maxAllowedArea = (screenArea * 0.72).toLong()
         val results = ArrayList<SnapRect>(64)
-        collectNodes(
-            node = root,
-            depth = 0,
-            screenW = screenW,
-            screenH = screenH,
-            maxAllowedArea = maxAllowedArea,
-            out = results,
-        )
-        // Sort smallest-first so inner buttons win over enclosing clickable cards
+        collectNodes(root, 0, screenW, screenH, maxAllowedArea, results)
         results.sortBy { it.area }
         cachedTargets = results
     }
 
-    /**
-     * Finds the best interactive target within [radiusPx] of (x, y).
-     * Prefers the smallest target containing the cursor; otherwise the closest edge within radiusPx.
-     */
     fun findBestSnap(x: Float, y: Float, radiusPx: Float): SnapRect? {
         val list = cachedTargets
         if (list.isEmpty()) return null
-
-        // 1. Direct hit (list is sorted smallest-first)
         for (sr in list) {
             if (x >= sr.left && x <= sr.right && y >= sr.top && y <= sr.bottom) {
                 return sr
             }
         }
-
-        // 2. Magnetic proximity snap within radiusPx
         var best: SnapRect? = null
         var bestDist = radiusPx
         for (sr in list) {

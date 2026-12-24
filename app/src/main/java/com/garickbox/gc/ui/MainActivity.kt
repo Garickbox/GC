@@ -26,13 +26,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.garickbox.gc.core.data.GcPreferences
 import com.garickbox.gc.core.inject.GcAccessibilityService
-import com.garickbox.gc.core.model.ModeConfig
+import com.garickbox.gc.core.model.GyroConfig
 import com.garickbox.gc.core.service.GcForegroundService
-import com.garickbox.gc.feature.mode2.MediaPipeGazeTracker
+import com.garickbox.gc.feature.gyro.TapDetector
 import com.garickbox.gc.ui.theme.GcTheme
 import kotlinx.coroutines.launch
 
-private enum class AppRoute { ONBOARDING, DASHBOARD, CALIBRATION }
+private enum class AppRoute { ONBOARDING, DASHBOARD }
 
 class MainActivity : ComponentActivity() {
 
@@ -45,13 +45,12 @@ class MainActivity : ComponentActivity() {
         setContent {
             GcTheme {
                 val scope = rememberCoroutineScope()
-                val config by preferences.configFlow.collectAsState(initial = ModeConfig())
-                val calibration by preferences.calibrationFlow.collectAsState(initial = null)
-                val autoBias by preferences.autoBiasFlow.collectAsState(initial = 0f to 0f)
+                val config by preferences.configFlow.collectAsState(initial = GyroConfig())
                 val connected by GcAccessibilityService.isConnected.collectAsState()
                 val overlayActive by GcAccessibilityService.isOverlayActive.collectAsState()
+                val paused by GcAccessibilityService.isPaused.collectAsState()
                 val statusMsg by GcAccessibilityService.lastStatusMessage.collectAsState()
-                val gazeStatus by remember { MediaPipeGazeTracker.shared(applicationContext) }.status.collectAsState()
+                val tapTelemetry by TapDetector.telemetry.collectAsState()
 
                 var perms by remember { mutableStateOf(readPermissions()) }
                 var route by remember {
@@ -60,15 +59,41 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                // Live tap test sensor preview ONLY while Dashboard is visible & overlay is not running
+                val previewTapDetector = remember {
+                    TapDetector(
+                        context = applicationContext,
+                        gyroSpeedProvider = { 0f },
+                        onFirstTapArmed = {},
+                        onTapSequence = {},
+                    )
+                }
+                previewTapDetector.thresholdG = config.tapThresholdG
+
                 val lifecycleOwner = LocalLifecycleOwner.current
-                DisposableEffect(lifecycleOwner) {
+                DisposableEffect(lifecycleOwner, route, overlayActive) {
                     val obs = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            perms = readPermissions()
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> {
+                                perms = readPermissions()
+                                if (route == AppRoute.DASHBOARD && !overlayActive) {
+                                    previewTapDetector.start()
+                                }
+                            }
+                            Lifecycle.Event.ON_PAUSE -> previewTapDetector.stop()
+                            else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(obs)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+                    if (route == AppRoute.DASHBOARD && !overlayActive) {
+                        previewTapDetector.start()
+                    } else {
+                        previewTapDetector.stop()
+                    }
+                    onDispose {
+                        previewTapDetector.stop()
+                        lifecycleOwner.lifecycle.removeObserver(obs)
+                    }
                 }
 
                 Surface(
@@ -86,97 +111,31 @@ class MainActivity : ComponentActivity() {
                         )
 
                         AppRoute.DASHBOARD -> ControlDashboardScreen(
-                            perms = perms,
                             config = config,
                             isServiceConnected = connected,
                             isOverlayActive = overlayActive,
+                            isPaused = paused,
                             statusMessage = statusMsg,
-                            calibrationPoints = calibration?.pointCount,
-                            calibrationErrorPx = calibration?.avgErrorPx,
-                            autoBiasX = autoBias.first,
-                            autoBiasY = autoBias.second,
-                            gazeTrackerMessage = gazeStatus.message,
-                            gazeZoomFactor = gazeStatus.zoomFactor,
-                            gazeIsCropped = gazeStatus.isCropped,
-                            gazeEyeNoiseNorm = gazeStatus.eyeNoiseNorm,
-                            gazeHeadNoiseDeg = gazeStatus.headNoiseDeg,
-                            onQuickStartGyro = {
-                                scope.launch {
-                                    preferences.updateConfig { it.copy(activeModeId = "mode4_gyro") }
-                                    val svc = GcAccessibilityService.instance
-                                    if (svc != null) {
-                                        val useCam = config.gyroWinkClickEnabled && perms.cameraGranted
-                                        GcForegroundService.startSafe(this@MainActivity, useCam)
-                                        svc.startControl("mode4_gyro")
-                                    } else {
-                                        route = AppRoute.ONBOARDING
-                                    }
-                                }
-                            },
-                            onQuickStartNose = {
-                                scope.launch {
-                                    preferences.updateConfig {
-                                        it.copy(activeModeId = "mode2_gaze", cursorDriver = "nose")
-                                    }
-                                    val svc = GcAccessibilityService.instance
-                                    if (svc != null) {
-                                        if (perms.cameraGranted) {
-                                            GcForegroundService.startSafe(this@MainActivity, true)
-                                        }
-                                        svc.startControl("mode2_gaze")
-                                    } else {
-                                        route = AppRoute.ONBOARDING
-                                    }
-                                }
-                            },
-                            onSelectMode = { modeId ->
-                                scope.launch {
-                                    preferences.updateConfig { it.copy(activeModeId = modeId) }
-                                }
-                            },
+                            tapTelemetry = tapTelemetry,
                             onToggleOverlay = {
                                 val svc = GcAccessibilityService.instance
                                 if (svc != null) {
                                     if (overlayActive) {
                                         svc.stopControl()
                                     } else {
-                                        // Start FGS from FOREGROUND Activity so Android 14+ grants while-in-use camera access
-                                        val useCam = config.activeModeId == "mode2_gaze" && perms.cameraGranted
-                                        GcForegroundService.startSafe(this@MainActivity, useCam)
-                                        svc.startControl(config.activeModeId)
+                                        GcForegroundService.startSafe(this@MainActivity)
+                                        svc.startControl()
                                     }
                                 } else {
                                     route = AppRoute.ONBOARDING
                                 }
                             },
+                            onTogglePause = { GcAccessibilityService.instance?.togglePauseNow() },
+                            onCenterCursor = { GcAccessibilityService.instance?.centerCursorNow() },
                             onUpdateConfig = { transform ->
                                 scope.launch { preferences.updateConfig(transform) }
                             },
                             onOpenOnboarding = { route = AppRoute.ONBOARDING },
-                            onOpenCalibration = {
-                                if (perms.cameraGranted) {
-                                    GcForegroundService.startSafe(this@MainActivity, true)
-                                }
-                                route = AppRoute.CALIBRATION
-                            },
-                            onResetAutoBias = {
-                                scope.launch {
-                                    preferences.saveAutoBias(0f, 0f)
-                                    GcAccessibilityService.instance?.resetAutoBiasIfActive()
-                                }
-                            },
-                            onCameraGranted = { perms = readPermissions() },
-                        )
-
-                        AppRoute.CALIBRATION -> CalibrationScreen(
-                            onSave = { model, profile ->
-                                scope.launch {
-                                    preferences.saveCalibration(model, profile)
-                                    GcAccessibilityService.instance?.reloadCalibrationIfActive()
-                                    route = AppRoute.DASHBOARD
-                                }
-                            },
-                            onCancel = { route = AppRoute.DASHBOARD },
                         )
                     }
                 }
@@ -193,16 +152,11 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
-        val camOk = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA,
-        ) == PackageManager.PERMISSION_GRANTED
         return PermissionSnapshot(
             accessibilityEnabled = isAccessibilityServiceEnabled(),
             notificationsGranted = notifOk,
             overlayGranted = Settings.canDrawOverlays(this),
             batteryIgnored = isBatteryOptimizationIgnored(this),
-            cameraGranted = camOk,
         )
     }
 
