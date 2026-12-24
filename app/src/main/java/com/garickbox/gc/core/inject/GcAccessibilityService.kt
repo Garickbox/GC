@@ -24,6 +24,7 @@ import com.garickbox.gc.feature.mode1.TouchpadControlSource
 import com.garickbox.gc.feature.mode2.GazeControlSource
 import com.garickbox.gc.feature.mode2.TargetSnapper
 import com.garickbox.gc.feature.mode3.ExternalStubControlSource
+import com.garickbox.gc.feature.mode4.GyroControlSource
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +66,7 @@ class GcAccessibilityService : AccessibilityService() {
 
     private var touchpadSource: TouchpadControlSource? = null
     private var gazeSource: GazeControlSource? = null
+    private var gyroSource: GyroControlSource? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -79,10 +81,12 @@ class GcAccessibilityService : AccessibilityService() {
             overlayRenderer = OverlayRenderer(this, wm)
             touchpadSource = TouchpadControlSource(this, wm)
             gazeSource = GazeControlSource(this, wm, prefs, targetSnapper)
+            gyroSource = GyroControlSource(this, wm, targetSnapper)
 
             modeRegistry = ModeRegistry().apply {
                 register(touchpadSource!!)
                 register(gazeSource!!)
+                register(gyroSource!!)
                 register(ExternalStubControlSource())
             }
 
@@ -93,11 +97,11 @@ class GcAccessibilityService : AccessibilityService() {
                     overlayRenderer?.applyConfig(cfg)
                     activeSource?.updateConfig(cfg)
                     if (modeChanged && _isOverlayActive.value) {
-                        val wantsCamera = modeRegistry?.get(cfg.activeModeId)?.requiresCamera == true
+                        val wantsCamera = (modeRegistry?.get(cfg.activeModeId)?.requiresCamera == true) || (cfg.activeModeId == "mode4_gyro" && cfg.gyroWinkClickEnabled)
                         GcForegroundService.startSafe(this@GcAccessibilityService, wantsCamera)
                         switchActiveSource(cfg.activeModeId)
                     }
-                    if (cfg.activeModeId == "mode2_gaze" && cfg.targetSnapEnabled && _isOverlayActive.value) {
+                    if ((cfg.activeModeId == "mode2_gaze" || cfg.activeModeId == "mode4_gyro") && cfg.targetSnapEnabled && _isOverlayActive.value) {
                         scheduleTargetRefresh(force = true)
                     }
                 }
@@ -110,7 +114,8 @@ class GcAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!_isOverlayActive.value || currentConfig.activeModeId != "mode2_gaze" || !currentConfig.targetSnapEnabled) {
+        val snapMode = currentConfig.activeModeId == "mode2_gaze" || currentConfig.activeModeId == "mode4_gyro"
+        if (!_isOverlayActive.value || !snapMode || !currentConfig.targetSnapEnabled) {
             return
         }
         val type = event?.eventType ?: return
@@ -164,12 +169,12 @@ class GcAccessibilityService : AccessibilityService() {
             if (targetMode != currentConfig.activeModeId) {
                 currentConfig = currentConfig.copy(activeModeId = targetMode)
             }
-            val useCamera = modeRegistry?.get(targetMode)?.requiresCamera == true
+            val useCamera = (modeRegistry?.get(targetMode)?.requiresCamera == true) || (targetMode == "mode4_gyro" && currentConfig.gyroWinkClickEnabled)
             GcForegroundService.startSafe(this, useCamera)
             renderer.attach(currentConfig)
             switchActiveSource(targetMode)
             _isOverlayActive.value = true
-            if (targetMode == "mode2_gaze" && currentConfig.targetSnapEnabled) {
+            if ((targetMode == "mode2_gaze" || targetMode == "mode4_gyro") && currentConfig.targetSnapEnabled) {
                 scheduleTargetRefresh(force = true)
             }
             _lastStatusMessage.value = "Активно: ${activeSource?.title ?: targetMode}"
@@ -230,7 +235,7 @@ class GcAccessibilityService : AccessibilityService() {
         runCatching {
             when (cmd) {
                 is ControlCommand.MoveDelta ->
-                    renderer.moveDelta(cmd.dx, cmd.dy, if (cmd.rawPixels) 1f else currentConfig.cursorSpeed)
+                    renderer.moveDelta(cmd.dx, cmd.dy, if (cmd.rawPixels) 1f else currentConfig.cursorSpeed, bypassFilter = cmd.rawPixels)
                 is ControlCommand.MoveTo ->
                     renderer.moveTo(cmd.x, cmd.y)
                 is ControlCommand.DwellProgress ->
@@ -295,9 +300,11 @@ class GcAccessibilityService : AccessibilityService() {
     private fun performTapWithHiding(pt: CursorPoint, durationMs: Long) {
         val hidPad = touchpadSource?.temporarilyHideIfCovering(pt) == true
         val hidGaze = gazeSource?.temporarilyHideIfCovering(pt) == true
+        val hidGyro = gyroSource?.temporarilyHideIfCovering(pt) == true
         val restoreAll: () -> Unit = {
             if (hidPad) touchpadSource?.restoreVisibility()
             if (hidGaze) gazeSource?.restoreVisibility()
+            if (hidGyro) gyroSource?.restoreVisibility()
         }
         val exec: () -> Unit = {
             runCatching {
@@ -328,7 +335,7 @@ class GcAccessibilityService : AccessibilityService() {
                 tryNodeClickFallback(pt)
             }
         }
-        if (hidPad || hidGaze) mainHandler.postDelayed(exec, 45L) else exec()
+        if (hidPad || hidGaze || hidGyro) mainHandler.postDelayed(exec, 45L) else exec()
     }
 
     private fun performSwipe(from: CursorPoint, to: CursorPoint, durationMs: Long) {

@@ -47,6 +47,7 @@ fun ControlDashboardScreen(
     gazeEyeNoiseNorm: Float,
     gazeHeadNoiseDeg: Float,
     onSelectMode: (String) -> Unit,
+    onQuickStartGyro: () -> Unit,
     onQuickStartNose: () -> Unit,
     onToggleOverlay: () -> Unit,
     onUpdateConfig: ((ModeConfig) -> ModeConfig) -> Unit,
@@ -62,6 +63,11 @@ fun ControlDashboardScreen(
     }
 
     val modes = listOf(
+        Triple(
+            "mode4_gyro",
+            "Режим 4 · Гироскоп (Воздушная мышь · v0.5.0)",
+            "Аппаратный датчик телефона (100 Гц): как реальная аналоговая мышь, без камеры, дрожи и калибровки.",
+        ),
         Triple(
             "mode1_touchpad",
             "Режим 1 · Курсор (Тачпад)",
@@ -94,7 +100,7 @@ fun ControlDashboardScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "GC Control v0.4",
+                    text = "GC Control v0.5",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -127,6 +133,24 @@ fun ControlDashboardScreen(
                 },
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
+            )
+        }
+
+        // Prominent 1-tap Hardware Gyroscope Air-Mouse button (recommended!)
+        Button(
+            onClick = onQuickStartGyro,
+            enabled = isServiceConnected,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+        ) {
+            Text(
+                text = if (isOverlayActive && config.activeModeId == "mode4_gyro") {
+                    "📱 Гироскоп активен (плавная мышь 100 Гц)"
+                } else {
+                    "📱 Гироскоп — плавная воздушная мышь (без камеры)"
+                },
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF052E16),
             )
         }
 
@@ -178,6 +202,55 @@ fun ControlDashboardScreen(
                         }
                     }
                     Text(desc, style = MaterialTheme.typography.bodySmall, color = Color(0xFFCBD5E1))
+                }
+            }
+        }
+
+        // Hardware Gyroscope Air-Mouse card (Mode 4)
+        if (config.activeModeId == "mode4_gyro") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF06231D)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Гироскоп — воздушная мышь (100 Гц)", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "Слегка поворачивай/наклоняй телефон в руке — курсор скользит плавно и чётко, без задержки и без камеры. Держишь спокойно — стоит как вкопанный.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFA7F3D0),
+                    )
+                    LabeledSlider(
+                        "Чувствительность мыши",
+                        "${"%.2f".format(config.gyroSensitivity)}×",
+                        config.gyroSensitivity,
+                        0.4f..2.6f,
+                    ) { v ->
+                        onUpdateConfig { it.copy(gyroSensitivity = v) }
+                    }
+                    LabeledSlider(
+                        "Мёртвая зона (анти-дрожь)",
+                        "${"%.1f".format(config.gyroDeadzoneDegPerSec)}°/с",
+                        config.gyroDeadzoneDegPerSec,
+                        0.5f..5.0f,
+                    ) { v ->
+                        onUpdateConfig { it.copy(gyroDeadzoneDegPerSec = v) }
+                    }
+                    ToggleRow("Инверсия X (влево / вправо)", config.gyroInvertX) { c ->
+                        onUpdateConfig { it.copy(gyroInvertX = c) }
+                    }
+                    ToggleRow("Инверсия Y (вверх / вниз)", config.gyroInvertY) { c ->
+                        onUpdateConfig { it.copy(gyroInvertY = c) }
+                    }
+                    ToggleRow("Подсветка реальных кнопок", config.targetSnapEnabled) { c ->
+                        onUpdateConfig { it.copy(targetSnapEnabled = c) }
+                    }
+                    ToggleRow("Гибрид: клик левым глазом / щёки = Назад (камера)", config.gyroWinkClickEnabled) { c ->
+                        if (c && !perms.cameraGranted) {
+                            cameraLauncher.launch(Manifest.permission.CAMERA)
+                        } else {
+                            onUpdateConfig { it.copy(gyroWinkClickEnabled = c) }
+                        }
+                    }
                 }
             }
         }
@@ -235,13 +308,32 @@ fun ControlDashboardScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF94A3B8),
                         )
+                        ToggleRow("Компенсация тряски рук (IMU гироскоп)", config.noseImuStabilizeEnabled) { c ->
+                            onUpdateConfig { it.copy(noseImuStabilizeEnabled = c) }
+                        }
                         LabeledSlider(
-                            "Скорость носа",
+                            "Скорость X (влево/вправо)",
                             "${"%.2f".format(config.noseSpeed)}×",
                             config.noseSpeed,
                             0.4f..2.6f,
                         ) { v ->
                             onUpdateConfig { it.copy(noseSpeed = v) }
+                        }
+                        LabeledSlider(
+                            "Скорость Y (вверх/вниз)",
+                            "${"%.2f".format(config.noseSpeedY)}×",
+                            config.noseSpeedY,
+                            0.5f..3.0f,
+                        ) { v ->
+                            onUpdateConfig { it.copy(noseSpeedY = v) }
+                        }
+                        LabeledSlider(
+                            "Усиление движения вниз",
+                            "${"%.2f".format(config.noseDownBoost)}×",
+                            config.noseDownBoost,
+                            1.0f..2.6f,
+                        ) { v ->
+                            onUpdateConfig { it.copy(noseDownBoost = v) }
                         }
                         LabeledSlider(
                             "Мёртвая зона носа (анти-дрожь)",

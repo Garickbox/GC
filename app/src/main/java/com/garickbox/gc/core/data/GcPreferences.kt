@@ -52,6 +52,14 @@ class GcPreferences(private val context: Context) {
         val NOSE_DEADZONE = floatPreferencesKey("nose_deadzone_deg")
         val NOSE_INVERT_X = booleanPreferencesKey("nose_invert_x")
         val NOSE_INVERT_Y = booleanPreferencesKey("nose_invert_y")
+        val NOSE_SPEED_Y = floatPreferencesKey("nose_speed_y")
+        val NOSE_DOWN_BOOST = floatPreferencesKey("nose_down_boost")
+        val NOSE_IMU_STABILIZE = booleanPreferencesKey("nose_imu_stabilize")
+        val GYRO_SENSITIVITY = floatPreferencesKey("gyro_sensitivity")
+        val GYRO_DEADZONE = floatPreferencesKey("gyro_deadzone_dps")
+        val GYRO_INVERT_X = booleanPreferencesKey("gyro_invert_x")
+        val GYRO_INVERT_Y = booleanPreferencesKey("gyro_invert_y")
+        val GYRO_WINK_CLICK = booleanPreferencesKey("gyro_wink_click")
     }
 
     val configFlow: Flow<ModeConfig> = context.gcDataStore.data
@@ -99,6 +107,14 @@ class GcPreferences(private val context: Context) {
             prefs[Keys.NOSE_DEADZONE] = next.noseDeadzoneDeg
             prefs[Keys.NOSE_INVERT_X] = next.noseInvertX
             prefs[Keys.NOSE_INVERT_Y] = next.noseInvertY
+            prefs[Keys.NOSE_SPEED_Y] = next.noseSpeedY
+            prefs[Keys.NOSE_DOWN_BOOST] = next.noseDownBoost
+            prefs[Keys.NOSE_IMU_STABILIZE] = next.noseImuStabilizeEnabled
+            prefs[Keys.GYRO_SENSITIVITY] = next.gyroSensitivity
+            prefs[Keys.GYRO_DEADZONE] = next.gyroDeadzoneDegPerSec
+            prefs[Keys.GYRO_INVERT_X] = next.gyroInvertX
+            prefs[Keys.GYRO_INVERT_Y] = next.gyroInvertY
+            prefs[Keys.GYRO_WINK_CLICK] = next.gyroWinkClickEnabled
         }
     }
 
@@ -152,5 +168,13 @@ class GcPreferences(private val context: Context) {
         noseDeadzoneDeg = prefs[Keys.NOSE_DEADZONE] ?: 3.8f,
         noseInvertX = prefs[Keys.NOSE_INVERT_X] ?: true,
         noseInvertY = prefs[Keys.NOSE_INVERT_Y] ?: false,
+        noseSpeedY = prefs[Keys.NOSE_SPEED_Y] ?: 1.65f,
+        noseDownBoost = prefs[Keys.NOSE_DOWN_BOOST] ?: 1.65f,
+        noseImuStabilizeEnabled = prefs[Keys.NOSE_IMU_STABILIZE] ?: true,
+        gyroSensitivity = prefs[Keys.GYRO_SENSITIVITY] ?: 1.25f,
+        gyroDeadzoneDegPerSec = prefs[Keys.GYRO_DEADZONE] ?: 1.8f,
+        gyroInvertX = prefs[Keys.GYRO_INVERT_X] ?: false,
+        gyroInvertY = prefs[Keys.GYRO_INVERT_Y] ?: false,
+        gyroWinkClickEnabled = prefs[Keys.GYRO_WINK_CLICK] ?: false,
     )
 }

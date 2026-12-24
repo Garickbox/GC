@@ -100,6 +100,19 @@ class MainActivity : ComponentActivity() {
                             gazeIsCropped = gazeStatus.isCropped,
                             gazeEyeNoiseNorm = gazeStatus.eyeNoiseNorm,
                             gazeHeadNoiseDeg = gazeStatus.headNoiseDeg,
+                            onQuickStartGyro = {
+                                scope.launch {
+                                    preferences.updateConfig { it.copy(activeModeId = "mode4_gyro") }
+                                    val svc = GcAccessibilityService.instance
+                                    if (svc != null) {
+                                        val useCam = config.gyroWinkClickEnabled && perms.cameraGranted
+                                        GcForegroundService.startSafe(this@MainActivity, useCam)
+                                        svc.startControl("mode4_gyro")
+                                    } else {
+                                        route = AppRoute.ONBOARDING
+                                    }
+                                }
+                            },
                             onQuickStartNose = {
                                 scope.launch {
                                     preferences.updateConfig {

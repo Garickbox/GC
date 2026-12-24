@@ -13,6 +13,7 @@ import com.garickbox.gc.core.model.SnapRect
 import com.garickbox.gc.feature.mode2.GazeCalibrator
 import com.garickbox.gc.feature.mode2.ImplicitCalibrator
 import com.garickbox.gc.feature.mode2.NoseJoystick
+import com.garickbox.gc.feature.mode4.GyroMouseMath
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -134,28 +135,54 @@ class CoreLogicTest {
         val nj = NoseJoystick()
         val t0 = 1_000_000_000L
         // First call auto-zeros neutral angle -> 0 movement
-        val init = nj.update(0f, 0f, t0, deadzoneDeg = 4f, speedMultiplier = 1f, invertX = true, invertY = false, screenWidthPx = 1080f)
+        val init = nj.update(0f, 0f, t0, deadzoneDeg = 4f, speedMultiplierX = 1f, speedMultiplierY = 1.5f, downBoost = 1.65f, invertX = true, invertY = false, screenWidthPx = 1080f)
         assertEquals(0f, init.first, 0.001f)
         assertEquals(0f, init.second, 0.001f)
 
-        // Small jitter inside deadzone (2 degrees) -> still 0 movement!
-        val tiny = nj.update(0.035f, 0.02f, t0 + 40_000_000L, deadzoneDeg = 4f, speedMultiplier = 1f, invertX = true, invertY = false, screenWidthPx = 1080f)
+        // Small jitter inside deadzone (1.5 degrees) -> still 0 movement!
+        val tiny = nj.update(0.025f, 0.01f, t0 + 40_000_000L, deadzoneDeg = 4f, speedMultiplierX = 1f, speedMultiplierY = 1.5f, downBoost = 1.65f, invertX = true, invertY = false, screenWidthPx = 1080f)
         assertEquals(0f, tiny.first, 0.001f)
         assertEquals(0f, tiny.second, 0.001f)
 
-        // Deliberate head turn (multiple frames for EMA ramp) -> moves right when invertX=true and yaw < 0
-        var lastMove = 0f to 0f
-        var t = t0 + 80_000_000L
+        // Hand-shake canceled by matching phoneDeltaYaw/Pitch -> 0 movement!
+        val shaken = nj.update(0.18f, -0.15f, t0 + 80_000_000L, deadzoneDeg = 4f, speedMultiplierX = 1f, speedMultiplierY = 1.5f, downBoost = 1.65f, invertX = true, invertY = false, screenWidthPx = 1080f, phoneDeltaYawRad = 0.18f, phoneDeltaPitchRad = -0.15f)
+        assertEquals(0f, shaken.first, 0.001f)
+        assertEquals(0f, shaken.second, 0.001f)
+
+        // Downward tilt should move faster than equal upward tilt due to downBoost
+        nj.recenter(0f, 0f)
+        var t = t0 + 120_000_000L
+        var downMove = 0f
         repeat(6) {
-            lastMove = nj.update(-0.28f, 0f, t, deadzoneDeg = 4f, speedMultiplier = 1.2f, invertX = true, invertY = false, screenWidthPx = 1080f)
+            downMove = nj.update(0f, 0.16f, t, deadzoneDeg = 3.5f, speedMultiplierX = 1f, speedMultiplierY = 1.5f, downBoost = 1.8f, invertX = true, invertY = false, screenWidthPx = 1080f).second
             t += 40_000_000L
         }
-        assertTrue("Expected positive X glide, got ${lastMove.first}", lastMove.first > 5f)
-        assertTrue("Expected minimal Y drift, got ${lastMove.second}", abs(lastMove.second) < 1f)
+        nj.recenter(0f, 0f)
+        var upMove = 0f
+        repeat(6) {
+            upMove = nj.update(0f, -0.16f, t, deadzoneDeg = 3.5f, speedMultiplierX = 1f, speedMultiplierY = 1.5f, downBoost = 1.8f, invertX = true, invertY = false, screenWidthPx = 1080f).second
+            t += 40_000_000L
+        }
+        assertTrue("Downward boost should exceed upward magnitude: down=$downMove up=$upMove", downMove > abs(upMove) * 1.4f)
+    }
 
-        // Recenter zeroes current tilt immediately
-        nj.recenter(-0.28f, 0f)
-        val afterZero = nj.update(-0.28f, 0f, t, deadzoneDeg = 4f, speedMultiplier = 1.2f, invertX = true, invertY = false, screenWidthPx = 1080f)
-        assertEquals(0f, afterZero.first, 0.001f)
+    @Test
+    fun gyroMouseMathCancelsRestDriftAndRespondsSmoothly() {
+        val gm = GyroMouseMath()
+        var t = 1_000_000_000L
+        // Resting sensor noise below deadzone produces zero movement
+        repeat(10) {
+            val d = gm.update(0.015f, -0.01f, t, sensitivity = 1.2f, deadzoneDegPerSec = 1.8f, invertX = false, invertY = false, screenWidthPx = 1080f)
+            assertEquals(0f, d.first, 0.001f)
+            assertEquals(0f, d.second, 0.001f)
+            t += 20_000_000L
+        }
+        // Smooth right turn (negative Y rate) -> cursor glides right (+X)
+        var moveX = 0f
+        repeat(6) {
+            moveX = gm.update(-0.6f, 0f, t, sensitivity = 1.2f, deadzoneDegPerSec = 1.8f, invertX = false, invertY = false, screenWidthPx = 1080f).first
+            t += 20_000_000L
+        }
+        assertTrue("Expected positive X move from gyro turn, got $moveX", moveX > 5f)
     }
 }

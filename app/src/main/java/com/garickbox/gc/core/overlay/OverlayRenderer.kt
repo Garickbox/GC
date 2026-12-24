@@ -113,11 +113,21 @@ class OverlayRenderer(
         }
     }
 
-    fun moveDelta(dx: Float, dy: Float, speed: Float) {
+    fun moveDelta(dx: Float, dy: Float, speed: Float, bypassFilter: Boolean = false) {
         val bounds = screenBounds()
         rawX = (rawX + dx * speed).coerceIn(0f, bounds.width().toFloat())
         rawY = (rawY + dy * speed).coerceIn(0f, bounds.height().toFloat())
-        applyFilteredPosition(useDeadzone = false, clampJump = false)
+        if (bypassFilter) {
+            anchorX = rawX
+            anchorY = rawY
+            currentPoint = CursorPoint(rawX, rawY)
+            cursorView?.let { v ->
+                v.cursorX = rawX
+                v.cursorY = rawY
+            }
+        } else {
+            applyFilteredPosition(useDeadzone = false, clampJump = false)
+        }
     }
 
     fun moveTo(x: Float, y: Float) {

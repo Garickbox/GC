@@ -64,6 +64,7 @@ class GazeControlSource(
     private val tracker = MediaPipeGazeTracker.shared(context)
     private val implicitCalibrator = ImplicitCalibrator()
     private val noseJoystick = NoseJoystick()
+    private val phoneImu = PhoneImuTracker(context)
 
     private var job: Job? = null
     private var statusJob: Job? = null
@@ -117,6 +118,7 @@ class GazeControlSource(
         recenterOffsetX = 0f
         recenterOffsetY = 0f
         noseJoystick.reset()
+        if (config.noseImuStabilizeEnabled) phoneImu.start() else phoneImu.stop()
         tracker.setFaceCropEnabled(config.faceCropZoomEnabled)
         lastFaceSeenMs = System.currentTimeMillis()
         resetGestures()
@@ -160,7 +162,10 @@ class GazeControlSource(
         tracker.setFaceCropEnabled(config.faceCropZoomEnabled)
         if (driverChanged) {
             noseJoystick.reset()
+            if (config.cursorDriver == "nose" && config.noseImuStabilizeEnabled) phoneImu.start() else phoneImu.stop()
             driverBtn?.text = if (config.cursorDriver == "nose") "👃" else "👁"
+        } else if (config.cursorDriver == "nose") {
+            if (config.noseImuStabilizeEnabled) phoneImu.start() else phoneImu.stop()
         }
         if (!config.targetSnapEnabled && lastSnappedRect != null) {
             lastSnappedRect = null
@@ -198,6 +203,7 @@ class GazeControlSource(
 
     override fun stop() {
         tracker.release(OWNER_ID)
+        phoneImu.stop()
         job?.cancel()
         statusJob?.cancel()
         job = null
@@ -247,6 +253,7 @@ class GazeControlSource(
     private fun recenterToScreenMiddle() {
         val s = lastSample ?: return
         if (config.cursorDriver == "nose") {
+            phoneImu.rezero()
             noseJoystick.recenter(s.headYaw, s.headPitch)
             val dm = context.resources.displayMetrics
             val cx = dm.widthPixels * 0.5f
@@ -386,10 +393,14 @@ class GazeControlSource(
                 pitchRad = sample.headPitch,
                 timestampNs = sample.timestampNs,
                 deadzoneDeg = config.noseDeadzoneDeg,
-                speedMultiplier = config.noseSpeed,
+                speedMultiplierX = config.noseSpeed,
+                speedMultiplierY = config.noseSpeedY,
+                downBoost = config.noseDownBoost,
                 invertX = config.noseInvertX,
                 invertY = config.noseInvertY,
                 screenWidthPx = dm.widthPixels.toFloat(),
+                phoneDeltaYawRad = if (config.noseImuStabilizeEnabled) phoneImu.deltaYawRad else 0f,
+                phoneDeltaPitchRad = if (config.noseImuStabilizeEnabled) phoneImu.deltaPitchRad else 0f,
             )
             out(ControlCommand.CursorTint("normal"))
             if (dx != 0f || dy != 0f) {

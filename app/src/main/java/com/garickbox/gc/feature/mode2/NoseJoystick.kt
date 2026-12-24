@@ -5,14 +5,13 @@ import kotlin.math.hypot
 import kotlin.math.pow
 
 /**
- * Analog head-pose ("Нос") velocity cursor controller.
+ * IMU-stabilized Analog Head-Pose ("Нос") velocity cursor controller.
  *
- * Unlike absolute iris-to-pixel mapping (3-6 px travel in RGB video),
- * head yaw/pitch has ~10x larger signal-to-noise ratio. Combined with:
- *  - Auto-captured neutral head angle (re-zero anytime with ⌖ or brow raise)
- *  - Radial deadzone cone (cursor sits 100% still when you hold your head comfortably)
- *  - Nonlinear power curve (tiny tilt = pixel-accurate crawl, bigger tilt = fast glide)
- *  - Low-pass EMA smoothing on head angle deltas
+ * v0.5.0 upgrades solving jitter & hard downward movement:
+ *  - Median-of-3 pre-filter rejects single-frame camera spikes completely
+ *  - Subtracts live phone IMU rotation (hand tremor) when PhoneImuTracker is active
+ *  - Separate vertical range (11.5° vs 19° horizontal) + downward boost (1.65x default)
+ *  - Gentler response curve (pow 1.22 instead of 1.55) so small tilts feel natural & responsive
  */
 class NoseJoystick {
 
@@ -23,6 +22,16 @@ class NoseJoystick {
     private var smoothDpitch = 0f
     private var lastTimestampNs = 0L
 
+    private val yawHist = FloatArray(3)
+    private val pitchHist = FloatArray(3)
+    private var histCount = 0
+    private var histIdx = 0
+
+    var lastActiveDegX: Float = 0f
+        private set
+    var lastActiveDegY: Float = 0f
+        private set
+
     fun isZeroed(): Boolean = calibrated
 
     fun reset() {
@@ -32,6 +41,10 @@ class NoseJoystick {
         smoothDyaw = 0f
         smoothDpitch = 0f
         lastTimestampNs = 0L
+        histCount = 0
+        histIdx = 0
+        lastActiveDegX = 0f
+        lastActiveDegY = 0f
     }
 
     /** Re-zeros the neutral "straight ahead" head angle to the current pose. */
@@ -40,21 +53,26 @@ class NoseJoystick {
         basePitch = pitchRad
         smoothDyaw = 0f
         smoothDpitch = 0f
+        histCount = 0
+        histIdx = 0
+        lastActiveDegX = 0f
+        lastActiveDegY = 0f
         calibrated = true
     }
 
-    /**
-     * Converts current head pose (radians) into smooth relative cursor pixel delta (dx, dy).
-     */
     fun update(
         yawRad: Float,
         pitchRad: Float,
         timestampNs: Long,
         deadzoneDeg: Float,
-        speedMultiplier: Float,
+        speedMultiplierX: Float,
+        speedMultiplierY: Float,
+        downBoost: Float,
         invertX: Boolean,
         invertY: Boolean,
         screenWidthPx: Float,
+        phoneDeltaYawRad: Float = 0f,
+        phoneDeltaPitchRad: Float = 0f,
     ): Pair<Float, Float> {
         if (!calibrated) {
             recenter(yawRad, pitchRad)
@@ -69,36 +87,67 @@ class NoseJoystick {
         }
         lastTimestampNs = timestampNs
 
-        val rawDyaw = (yawRad - baseYaw).coerceIn(-MAX_ANGLE_RAD, MAX_ANGLE_RAD)
-        val rawDpitch = (pitchRad - basePitch).coerceIn(-MAX_ANGLE_RAD, MAX_ANGLE_RAD)
+        // Subtract phone hand-shake rotation before computing relative head tilt
+        val compYaw = yawRad - phoneDeltaYawRad
+        val compPitch = pitchRad - phoneDeltaPitchRad
 
-        // Low-pass smooth raw head angle deltas
+        // Median-of-3 spike rejection
+        yawHist[histIdx] = compYaw
+        pitchHist[histIdx] = compPitch
+        histIdx = (histIdx + 1) % 3
+        if (histCount < 3) histCount += 1
+
+        val medYaw = median3(yawHist, histCount)
+        val medPitch = median3(pitchHist, histCount)
+
+        val rawDyaw = (medYaw - baseYaw).coerceIn(-MAX_ANGLE_RAD, MAX_ANGLE_RAD)
+        val rawDpitch = (medPitch - basePitch).coerceIn(-MAX_ANGLE_RAD, MAX_ANGLE_RAD)
+
+        // Smooth EMA low-pass
         smoothDyaw += (rawDyaw - smoothDyaw) * EMA_ALPHA
         smoothDpitch += (rawDpitch - smoothDpitch) * EMA_ALPHA
 
-        val deadzoneRad = (deadzoneDeg.coerceIn(1.0f, 12.0f) * PI / 180.0).toFloat()
-        val mag = hypot(smoothDyaw, smoothDpitch)
-        if (mag <= deadzoneRad) {
+        lastActiveDegX = (smoothDyaw * 180.0 / PI).toFloat()
+        lastActiveDegY = (smoothDpitch * 180.0 / PI).toFloat()
+
+        // Axis-normalized angle so nodding UP/DOWN takes less angle than turning LEFT/RIGHT
+        val nxAngle = smoothDyaw / MAX_ACTIVE_YAW_RAD
+        val nyAngle = smoothDpitch / MAX_ACTIVE_PITCH_RAD
+        val mag = hypot(nxAngle, nyAngle)
+        val deadzoneNorm = (deadzoneDeg.coerceIn(1.0f, 12.0f) * PI / 180.0).toFloat() / MAX_ACTIVE_YAW_RAD
+        if (mag <= deadzoneNorm) {
             return 0f to 0f
         }
 
-        val active = ((mag - deadzoneRad) / (MAX_ACTIVE_RAD - deadzoneRad)).coerceIn(0f, 1.35f)
-        val curved = active.toDouble().pow(1.55).toFloat()
-        val baseMaxPxPerSec = screenWidthPx.coerceAtLeast(720f) * 1.15f
-        val speedPxPerSec = baseMaxPxPerSec * speedMultiplier.coerceIn(0.3f, 3.0f) * curved
+        val active = ((mag - deadzoneNorm) / (1f - deadzoneNorm).coerceAtLeast(0.25f)).coerceIn(0f, 1.45f)
+        val curved = active.toDouble().pow(1.22).toFloat()
+        val dirX = (nxAngle / mag) * (if (invertX) -1f else 1f)
+        val dirY = (nyAngle / mag) * (if (invertY) -1f else 1f)
 
-        val nx = (smoothDyaw / mag) * (if (invertX) -1f else 1f)
-        val ny = (smoothDpitch / mag) * (if (invertY) -1f else 1f)
+        val baseSpeedPxPerSec = screenWidthPx.coerceAtLeast(720f) * 1.15f
+        val downFactor = if (dirY > 0f) downBoost.coerceIn(1.0f, 2.8f) else 1.0f
 
-        val dx = (nx * speedPxPerSec * dtSec).coerceIn(-MAX_STEP_PX, MAX_STEP_PX)
-        val dy = (ny * speedPxPerSec * dtSec).coerceIn(-MAX_STEP_PX, MAX_STEP_PX)
+        val dx = (dirX * curved * baseSpeedPxPerSec * speedMultiplierX.coerceIn(0.3f, 3.0f) * dtSec)
+            .coerceIn(-MAX_STEP_PX, MAX_STEP_PX)
+        val dy = (dirY * curved * baseSpeedPxPerSec * speedMultiplierY.coerceIn(0.4f, 3.2f) * downFactor * dtSec)
+            .coerceIn(-MAX_STEP_PX, MAX_STEP_PX)
         return dx to dy
     }
 
+    private fun median3(buf: FloatArray, count: Int): Float = when (count) {
+        1 -> buf[0]
+        2 -> (buf[0] + buf[1]) * 0.5f
+        else -> {
+            val a = buf[0]; val b = buf[1]; val c = buf[2]
+            maxOf(minOf(a, b), minOf(maxOf(a, b), c))
+        }
+    }
+
     companion object {
-        private const val EMA_ALPHA = 0.28f
+        private const val EMA_ALPHA = 0.22f
         private const val MAX_ANGLE_RAD = 0.65f
-        private const val MAX_ACTIVE_RAD = 0.34f // ~19.5 degrees for full cruise speed
+        private const val MAX_ACTIVE_YAW_RAD = 0.30f   // ~17° for full horizontal speed
+        private const val MAX_ACTIVE_PITCH_RAD = 0.20f // ~11.5° for full vertical speed
         private const val MAX_STEP_PX = 140f
     }
 }

@@ -96,6 +96,15 @@ data class ModeConfig(
     val noseDeadzoneDeg: Float = 3.8f,
     val noseInvertX: Boolean = true,
     val noseInvertY: Boolean = false,
+    // v0.5.0: IMU-stabilized Nose downward boost + dedicated Hardware Gyroscope Air-Mouse (mode4_gyro)
+    val noseSpeedY: Float = 1.65f,
+    val noseDownBoost: Float = 1.65f,
+    val noseImuStabilizeEnabled: Boolean = true,
+    val gyroSensitivity: Float = 1.25f,
+    val gyroDeadzoneDegPerSec: Float = 1.8f,
+    val gyroInvertX: Boolean = false,
+    val gyroInvertY: Boolean = false,
+    val gyroWinkClickEnabled: Boolean = false,
 )
 
 /**
