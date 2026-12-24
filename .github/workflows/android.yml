@@ -32,15 +32,39 @@ jobs:
       - name: Download MediaPipe Face Landmarker model
         run: |
           mkdir -p app/src/main/assets
-          curl -fSL --retry 3             -o app/src/main/assets/face_landmarker.task             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+          curl -fSL --retry 3 \
+            -o app/src/main/assets/face_landmarker.task \
+            "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
           ls -lh app/src/main/assets/face_landmarker.task
           test $(stat -c%s app/src/main/assets/face_landmarker.task) -gt 1000000
 
       - name: Run unit tests
-        run: gradle testDebugUnitTest --stacktrace
+        run: |
+          set -o pipefail
+          gradle testDebugUnitTest --stacktrace 2>&1 | tee /tmp/test.log
+
+      - name: Report test/compile error annotations
+        if: failure()
+        run: |
+          if [ -f /tmp/test.log ]; then
+            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|AssertionError|FAILED|Exception" /tmp/test.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace 2>&1 | tee /tmp/build.log
+
+      - name: Report build error annotations
+        if: failure()
+        run: |
+          if [ -f /tmp/build.log ]; then
+            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|ERROR:|FAILED" /tmp/build.log | head -n 25 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+          fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
