@@ -42,7 +42,12 @@ fun ControlDashboardScreen(
     autoBiasX: Float,
     autoBiasY: Float,
     gazeTrackerMessage: String,
+    gazeZoomFactor: Float,
+    gazeIsCropped: Boolean,
+    gazeEyeNoiseNorm: Float,
+    gazeHeadNoiseDeg: Float,
     onSelectMode: (String) -> Unit,
+    onQuickStartNose: () -> Unit,
     onToggleOverlay: () -> Unit,
     onUpdateConfig: ((ModeConfig) -> ModeConfig) -> Unit,
     onOpenOnboarding: () -> Unit,
@@ -64,8 +69,8 @@ fun ControlDashboardScreen(
         ),
         Triple(
             "mode2_gaze",
-            "Режим 2 · Взгляд + Жесты (v0.3.0)",
-            "Стабилизированный трекинг глаз MediaPipe, прилипание к кнопкам, автокалибровка и жесты лица.",
+            "Режим 2 · Камера (Нос / Взгляд v0.4.0)",
+            "HD кроп-зум лица + аналоговый курсор углом головы («Нос») или взгляд по 20 точкам + жесты лица.",
         ),
         Triple(
             "mode3_external",
@@ -89,7 +94,7 @@ fun ControlDashboardScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "GC Control v0.3",
+                    text = "GC Control v0.4",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -125,6 +130,32 @@ fun ControlDashboardScreen(
             )
         }
 
+        // Prominent 1-tap analog "Нос" (Head-Pose Joystick) button
+        Button(
+            onClick = {
+                if (!perms.cameraGranted) {
+                    cameraLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    onQuickStartNose()
+                }
+            },
+            enabled = isServiceConnected || !perms.cameraGranted,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0F766E)),
+        ) {
+            Text(
+                text = if (!perms.cameraGranted) {
+                    "👃 Нос — выдать камеру"
+                } else if (isOverlayActive && config.activeModeId == "mode2_gaze" && config.cursorDriver == "nose") {
+                    "👃 Нос активен (перецентрируй кнопкой ⌖)"
+                } else {
+                    "👃 Нос — аналоговый курсор (без калибровки)"
+                },
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+            )
+        }
+
         // Mode cards
         for ((id, title, desc) in modes) {
             val selected = config.activeModeId == id
@@ -151,28 +182,101 @@ fun ControlDashboardScreen(
             }
         }
 
-        // Calibration & camera status (Mode 2)
+        // Mode 2 Driver + HD Face Crop-Zoom card
         if (config.activeModeId == "mode2_gaze") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF0C2229)),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Режим курсора и HD-зум лица", fontWeight = FontWeight.Bold, color = Color.White)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val isNose = config.cursorDriver == "nose"
+                        Button(
+                            onClick = { onUpdateConfig { it.copy(cursorDriver = "nose") } },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isNose) Color(0xFF14B8A6) else Color(0xFF1E293B),
+                            ),
+                        ) {
+                            Text("👃 Нос", fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                        Button(
+                            onClick = { onUpdateConfig { it.copy(cursorDriver = "gaze") } },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (!isNose) Color(0xFF0284C7) else Color(0xFF1E293B),
+                            ),
+                        ) {
+                            Text("👁 Взгляд", fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+
+                    Text(
+                        text = if (gazeIsCropped) {
+                            "Зум лица: ${"%.1f".format(gazeZoomFactor)}× · Шум глаз: ±${"%.2f".format(gazeEyeNoiseNorm)} · Голова: ±${"%.1f".format(gazeHeadNoiseDeg)}°"
+                        } else {
+                            "Зум лица: ожидание · $gazeTrackerMessage"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF7DD3FC),
+                    )
+
+                    ToggleRow("Умный кроп-зум на лицо (HD 1280×720)", config.faceCropZoomEnabled) { c ->
+                        onUpdateConfig { it.copy(faceCropZoomEnabled = c) }
+                    }
+
+                    if (config.cursorDriver == "nose") {
+                        Text(
+                            "Наклоняй голову — курсор плавно едет как аналоговый джойстик. Нажми ⌖ на панели, чтобы обнулить центр.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF94A3B8),
+                        )
+                        LabeledSlider(
+                            "Скорость носа",
+                            "${"%.2f".format(config.noseSpeed)}×",
+                            config.noseSpeed,
+                            0.4f..2.6f,
+                        ) { v ->
+                            onUpdateConfig { it.copy(noseSpeed = v) }
+                        }
+                        LabeledSlider(
+                            "Мёртвая зона носа (анти-дрожь)",
+                            "${"%.1f".format(config.noseDeadzoneDeg)}°",
+                            config.noseDeadzoneDeg,
+                            1.5f..10.0f,
+                        ) { v ->
+                            onUpdateConfig { it.copy(noseDeadzoneDeg = v) }
+                        }
+                        ToggleRow("Инверсия X (влево / вправо)", config.noseInvertX) { c ->
+                            onUpdateConfig { it.copy(noseInvertX = c) }
+                        }
+                        ToggleRow("Инверсия Y (вверх / вниз)", config.noseInvertY) { c ->
+                            onUpdateConfig { it.copy(noseInvertY = c) }
+                        }
+                    }
+                }
+            }
+
+            // Calibration card (for absolute Gaze driver)
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1E2E)),
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Калибровка взгляда (20 точек)", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Калибровка взгляда (для режима 👁)", fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
                         text = if (calibrationPoints != null) {
                             val errTxt = calibrationErrorPx?.takeIf { it > 0f }?.let { " · ср. ошибка ${it.toInt()} px" } ?: ""
                             "Сохранено: $calibrationPoints точек$errTxt"
                         } else {
-                            "Ещё не откалибровано — рекомендуется пройти 20 точек"
+                            "Для «Носа» не нужна; для «Взгляда» пройди 20 точек"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (calibrationPoints != null) Color(0xFF34D399) else Color(0xFFFBBF24),
-                    )
-                    Text(
-                        text = "Статус трекера: $gazeTrackerMessage",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF94A3B8),
                     )
                     if (!perms.cameraGranted) {
                         Button(
@@ -207,9 +311,9 @@ fun ControlDashboardScreen(
                     ToggleRow("Магнит к реальным кнопкам и ссылкам", config.targetSnapEnabled) { c ->
                         onUpdateConfig { it.copy(targetSnapEnabled = c) }
                     }
-                    if (config.targetSnapEnabled) {
+                    if (config.targetSnapEnabled && config.cursorDriver == "gaze") {
                         LabeledSlider(
-                            "Радиус прилипания",
+                            "Радиус прилипания (для взгляда)",
                             "${config.snapRadiusDp.toInt()} dp",
                             config.snapRadiusDp,
                             24f..72f,
@@ -217,7 +321,7 @@ fun ControlDashboardScreen(
                             onUpdateConfig { it.copy(snapRadiusDp = v) }
                         }
                     }
-                    ToggleRow("Фоновая автокалибровка по кликам", config.autoCalibrateEnabled) { c ->
+                    ToggleRow("Фоновая автокалибровка по кликам (👁)", config.autoCalibrateEnabled) { c ->
                         onUpdateConfig { it.copy(autoCalibrateEnabled = c) }
                     }
                     val hasBias = abs(autoBiasX) >= 1f || abs(autoBiasY) >= 1f
@@ -247,7 +351,7 @@ fun ControlDashboardScreen(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("Жесты глаз и лица (MediaPipe)", fontWeight = FontWeight.Bold, color = Color.White)
                     Text(
-                        "Короткое закрытие левого = Клик · долгое (0.75 с) = Долгий клик · оба глаза игнорируются · кнопка ⌖ на мини-панели центрирует курсор.",
+                        "Работают и в «Носе», и во «Взгляде»: левый глаз = Клик · долгое (0.75 с) = Долгий клик · оба глаза игнорируются · кнопка ⌖ центрирует.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8),
                     )
@@ -272,7 +376,7 @@ fun ControlDashboardScreen(
                     ToggleRow("Поднять брови → Центрировать курсор", config.browUpRecenterEnabled) { c ->
                         onUpdateConfig { it.copy(browUpRecenterEnabled = c) }
                     }
-                    ToggleRow("Автоскролл взглядом у края экрана", config.edgeScrollEnabled) { c ->
+                    ToggleRow("Автоскролл у края экрана", config.edgeScrollEnabled) { c ->
                         onUpdateConfig { it.copy(edgeScrollEnabled = c) }
                     }
                     ToggleRow("Dwell-клик (дополнительно)", config.dwellClickEnabled) { c ->
@@ -306,7 +410,7 @@ fun ControlDashboardScreen(
                 LabeledSlider("Сглаживание (One Euro)", "${(config.smoothingStrength * 100).toInt()}%", config.smoothingStrength, 0f..1f) { v ->
                     onUpdateConfig { it.copy(smoothingStrength = v) }
                 }
-                LabeledSlider("Мёртвая зона (анти-дрожь)", "${config.deadzonePx.toInt()} px", config.deadzonePx, 0f..44f) { v ->
+                LabeledSlider("Мёртвая зона (для взгляда)", "${config.deadzonePx.toInt()} px", config.deadzonePx, 0f..44f) { v ->
                     onUpdateConfig { it.copy(deadzonePx = v) }
                 }
                 if (config.dwellClickEnabled) {

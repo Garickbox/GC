@@ -63,6 +63,7 @@ class GazeControlSource(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val tracker = MediaPipeGazeTracker.shared(context)
     private val implicitCalibrator = ImplicitCalibrator()
+    private val noseJoystick = NoseJoystick()
 
     private var job: Job? = null
     private var statusJob: Job? = null
@@ -105,6 +106,7 @@ class GazeControlSource(
     private var hudLp: WindowManager.LayoutParams? = null
     private var statusDot: View? = null
     private var pauseBtn: TextView? = null
+    private var driverBtn: TextView? = null
     private var temporarilyHidden = false
 
     override fun start(scope: CoroutineScope, config: ModeConfig, sink: (ControlCommand) -> Unit) {
@@ -114,6 +116,8 @@ class GazeControlSource(
         isPaused = false
         recenterOffsetX = 0f
         recenterOffsetY = 0f
+        noseJoystick.reset()
+        tracker.setFaceCropEnabled(config.faceCropZoomEnabled)
         lastFaceSeenMs = System.currentTimeMillis()
         resetGestures()
 
@@ -151,7 +155,13 @@ class GazeControlSource(
     }
 
     override fun updateConfig(config: ModeConfig) {
+        val driverChanged = config.cursorDriver != this.config.cursorDriver
         this.config = config
+        tracker.setFaceCropEnabled(config.faceCropZoomEnabled)
+        if (driverChanged) {
+            noseJoystick.reset()
+            driverBtn?.text = if (config.cursorDriver == "nose") "👃" else "👁"
+        }
         if (!config.targetSnapEnabled && lastSnappedRect != null) {
             lastSnappedRect = null
             sink?.invoke(ControlCommand.SnapTarget(null))
@@ -235,8 +245,17 @@ class GazeControlSource(
     }
 
     private fun recenterToScreenMiddle() {
-        val model = calibration ?: return
         val s = lastSample ?: return
+        if (config.cursorDriver == "nose") {
+            noseJoystick.recenter(s.headYaw, s.headPitch)
+            val dm = context.resources.displayMetrics
+            val cx = dm.widthPixels * 0.5f
+            val cy = dm.heightPixels * 0.5f
+            lastMappedPoint = CursorPoint(cx, cy)
+            sink?.invoke(ControlCommand.MoveTo(cx, cy))
+            return
+        }
+        val model = calibration ?: return
         val dm = context.resources.displayMetrics
         val base = model.map(s)
         val cx = dm.widthPixels * 0.5f
@@ -359,6 +378,42 @@ class GazeControlSource(
             return
         }
 
+        // 3b. Analog "Нос" (Head-Pose Joystick) driver — zero calibration needed, smooth velocity!
+        val dm = context.resources.displayMetrics
+        if (config.cursorDriver == "nose") {
+            val (dx, dy) = noseJoystick.update(
+                yawRad = sample.headYaw,
+                pitchRad = sample.headPitch,
+                timestampNs = sample.timestampNs,
+                deadzoneDeg = config.noseDeadzoneDeg,
+                speedMultiplier = config.noseSpeed,
+                invertX = config.noseInvertX,
+                invertY = config.noseInvertY,
+                screenWidthPx = dm.widthPixels.toFloat(),
+            )
+            out(ControlCommand.CursorTint("normal"))
+            if (dx != 0f || dy != 0f) {
+                out(ControlCommand.MoveDelta(dx, dy, rawPixels = true))
+                val prevPt = lastMappedPoint ?: CursorPoint(dm.widthPixels * 0.5f, dm.heightPixels * 0.5f)
+                val nextPt = CursorPoint(
+                    (prevPt.x + dx).coerceIn(0f, dm.widthPixels.toFloat()),
+                    (prevPt.y + dy).coerceIn(0f, dm.heightPixels.toFloat()),
+                )
+                lastMappedPoint = nextPt
+                // Highlight real button under cursor WITHOUT fighting joystick velocity
+                val snap = if (config.targetSnapEnabled) {
+                    targetSnapper.findBestSnap(nextPt.x, nextPt.y, 14f * dm.density)
+                } else {
+                    null
+                }
+                if (snap != lastSnappedRect) {
+                    lastSnappedRect = snap
+                    out(ControlCommand.SnapTarget(snap))
+                }
+            }
+            return
+        }
+
         // 4. Outlier gate on raw iris motion (prevents single bad webcam frame jump)
         val prev = lastAcceptedSample
         if (prev != null) {
@@ -370,7 +425,6 @@ class GazeControlSource(
         lastAcceptedSample = sample
 
         // 5. Map eye + head pose to screen coordinates + bias + recenter
-        val dm = context.resources.displayMetrics
         val model = calibration
         val basePoint = if (model != null) {
             model.map(sample)
@@ -512,6 +566,13 @@ class GazeControlSource(
 
         val pause = pillButton("⏸", "#334155") { togglePause() }
         pauseBtn = pause
+        val driver = pillButton(if (config.cursorDriver == "nose") "👃" else "👁", "#0F766E") {
+            val next = if (config.cursorDriver == "nose") "gaze" else "nose"
+            activeScope?.launch {
+                preferences.updateConfig { it.copy(cursorDriver = next) }
+            }
+        }
+        driverBtn = driver
         val recenter = pillButton("⌖", "#1D4ED8") { recenterToScreenMiddle() }
         val click = pillButton("Клик", "#0EA5E9") { sink?.invoke(ControlCommand.Click) }
         val up = pillButton("▲", "#1E293B") { sink?.invoke(ControlCommand.Scroll(ScrollDirection.UP)) }
@@ -520,6 +581,7 @@ class GazeControlSource(
 
         row.addView(dot)
         row.addView(pause)
+        row.addView(driver)
         row.addView(recenter)
         row.addView(click)
         row.addView(up)
@@ -579,6 +641,7 @@ class GazeControlSource(
         hudLp = null
         statusDot = null
         pauseBtn = null
+        driverBtn = null
     }
 
     private fun pillButton(label: String, hexColor: String, onClick: () -> Unit): TextView {

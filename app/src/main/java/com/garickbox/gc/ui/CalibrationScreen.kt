@@ -370,9 +370,14 @@ fun CalibrationScreen(
                         fontSize = 11.sp,
                     )
                     Text(
-                        text = "Стабильность: ${(status.stability * 100).toInt()}%",
+                        text = "Стабильность: ${(status.stability * 100).toInt()}% · Зум: ${"%.1f".format(status.zoomFactor)}×",
                         color = if (status.stability >= 0.5f) Color(0xFF34D399) else Color(0xFFFBBF24),
                         fontSize = 11.sp,
+                    )
+                    Text(
+                        text = "Шум: глаз ±${"%.2f".format(status.eyeNoiseNorm)} · гол. ±${"%.1f".format(status.headNoiseDeg)}°",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 10.sp,
                     )
                 }
             }

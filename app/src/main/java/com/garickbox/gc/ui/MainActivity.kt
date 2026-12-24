@@ -96,6 +96,26 @@ class MainActivity : ComponentActivity() {
                             autoBiasX = autoBias.first,
                             autoBiasY = autoBias.second,
                             gazeTrackerMessage = gazeStatus.message,
+                            gazeZoomFactor = gazeStatus.zoomFactor,
+                            gazeIsCropped = gazeStatus.isCropped,
+                            gazeEyeNoiseNorm = gazeStatus.eyeNoiseNorm,
+                            gazeHeadNoiseDeg = gazeStatus.headNoiseDeg,
+                            onQuickStartNose = {
+                                scope.launch {
+                                    preferences.updateConfig {
+                                        it.copy(activeModeId = "mode2_gaze", cursorDriver = "nose")
+                                    }
+                                    val svc = GcAccessibilityService.instance
+                                    if (svc != null) {
+                                        if (perms.cameraGranted) {
+                                            GcForegroundService.startSafe(this@MainActivity, true)
+                                        }
+                                        svc.startControl("mode2_gaze")
+                                    } else {
+                                        route = AppRoute.ONBOARDING
+                                    }
+                                }
+                            },
                             onSelectMode = { modeId ->
                                 scope.launch {
                                     preferences.updateConfig { it.copy(activeModeId = modeId) }

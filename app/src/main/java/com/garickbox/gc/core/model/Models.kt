@@ -41,10 +41,14 @@ data class GazeStatusSnapshot(
     val rightBlink: Float = 0f,
     val eyeSpan: Float = 0f,
     val stability: Float = 0f,
+    val zoomFactor: Float = 1f,
+    val isCropped: Boolean = false,
+    val eyeNoiseNorm: Float = 0f,
+    val headNoiseDeg: Float = 0f,
 )
 
 sealed interface ControlCommand {
-    data class MoveDelta(val dx: Float, val dy: Float) : ControlCommand
+    data class MoveDelta(val dx: Float, val dy: Float, val rawPixels: Boolean = false) : ControlCommand
     data class MoveTo(val x: Float, val y: Float) : ControlCommand
     data class DwellProgress(val progress: Float) : ControlCommand
     data class CursorTint(val tint: String) : ControlCommand // normal, drag, paused, wink, long, lost
@@ -85,6 +89,13 @@ data class ModeConfig(
     val mouthShiftScrollEnabled: Boolean = true,
     val jawOpenClickEnabled: Boolean = false,
     val browUpRecenterEnabled: Boolean = false,
+    // v0.4.0: HD face ROI crop-zoom + Analog Head-Pose ("Нос") cursor driver
+    val cursorDriver: String = "gaze", // "gaze" | "nose"
+    val faceCropZoomEnabled: Boolean = true,
+    val noseSpeed: Float = 1.15f,
+    val noseDeadzoneDeg: Float = 3.8f,
+    val noseInvertX: Boolean = true,
+    val noseInvertY: Boolean = false,
 )
 
 /**

@@ -230,7 +230,7 @@ class GcAccessibilityService : AccessibilityService() {
         runCatching {
             when (cmd) {
                 is ControlCommand.MoveDelta ->
-                    renderer.moveDelta(cmd.dx, cmd.dy, currentConfig.cursorSpeed)
+                    renderer.moveDelta(cmd.dx, cmd.dy, if (cmd.rawPixels) 1f else currentConfig.cursorSpeed)
                 is ControlCommand.MoveTo ->
                     renderer.moveTo(cmd.x, cmd.y)
                 is ControlCommand.DwellProgress ->
@@ -253,7 +253,7 @@ class GcAccessibilityService : AccessibilityService() {
                             renderer.setDragMode(false)
                         }
                     } else {
-                        if (currentConfig.activeModeId == "mode2_gaze") {
+                        if (currentConfig.activeModeId == "mode2_gaze" && currentConfig.cursorDriver != "nose") {
                             gazeSource?.onTargetClicked(gazeSource?.currentSnappedRect())
                         }
                         performTapWithHiding(pt, 65L)

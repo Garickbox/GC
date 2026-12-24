@@ -12,6 +12,7 @@ import com.garickbox.gc.core.model.ModeConfig
 import com.garickbox.gc.core.model.SnapRect
 import com.garickbox.gc.feature.mode2.GazeCalibrator
 import com.garickbox.gc.feature.mode2.ImplicitCalibrator
+import com.garickbox.gc.feature.mode2.NoseJoystick
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -126,5 +127,35 @@ class CoreLogicTest {
         assertEquals(0f, updated.second, 0.5f)
         ic.reset()
         assertEquals(0f, ic.biasX, 0.001f)
+    }
+
+    @Test
+    fun noseJoystickDeadzoneHoldsStillAndTiltMovesSmoothly() {
+        val nj = NoseJoystick()
+        val t0 = 1_000_000_000L
+        // First call auto-zeros neutral angle -> 0 movement
+        val init = nj.update(0f, 0f, t0, deadzoneDeg = 4f, speedMultiplier = 1f, invertX = true, invertY = false, screenWidthPx = 1080f)
+        assertEquals(0f, init.first, 0.001f)
+        assertEquals(0f, init.second, 0.001f)
+
+        // Small jitter inside deadzone (2 degrees) -> still 0 movement!
+        val tiny = nj.update(0.035f, 0.02f, t0 + 40_000_000L, deadzoneDeg = 4f, speedMultiplier = 1f, invertX = true, invertY = false, screenWidthPx = 1080f)
+        assertEquals(0f, tiny.first, 0.001f)
+        assertEquals(0f, tiny.second, 0.001f)
+
+        // Deliberate head turn (multiple frames for EMA ramp) -> moves right when invertX=true and yaw < 0
+        var lastMove = 0f to 0f
+        var t = t0 + 80_000_000L
+        repeat(6) {
+            lastMove = nj.update(-0.28f, 0f, t, deadzoneDeg = 4f, speedMultiplier = 1.2f, invertX = true, invertY = false, screenWidthPx = 1080f)
+            t += 40_000_000L
+        }
+        assertTrue("Expected positive X glide, got ${lastMove.first}", lastMove.first > 5f)
+        assertTrue("Expected minimal Y drift, got ${lastMove.second}", abs(lastMove.second) < 1f)
+
+        // Recenter zeroes current tilt immediately
+        nj.recenter(-0.28f, 0f)
+        val afterZero = nj.update(-0.28f, 0f, t, deadzoneDeg = 4f, speedMultiplier = 1.2f, invertX = true, invertY = false, screenWidthPx = 1080f)
+        assertEquals(0f, afterZero.first, 0.001f)
     }
 }

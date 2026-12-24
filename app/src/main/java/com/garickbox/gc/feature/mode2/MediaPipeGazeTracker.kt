@@ -37,6 +37,7 @@ import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -46,16 +47,36 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Shared singleton on-device eye & face-expression tracker using CameraX + MediaPipe Face Landmarker.
+ * Shared singleton on-device eye & head tracker using CameraX (HD 1280x720) + MediaPipe Face Landmarker.
  *
- * v0.3.0 stabilization upgrades:
- *  - BOTH irisX and irisY are normalized by EYE WIDTH (never open-eyelid height, which explodes on blink/squint)
- *  - Head roll compensation rotates eye-corner frame before computing iris offset
- *  - Extracts native ARKit blendshapes (cheekPuff, mouthLeft/Right, jawOpen, browInnerUp) at zero extra CV cost
- *  - Tracks inter-ocular eyeSpan (distance proxy) and rolling gaze stability score (0..1)
- *  - Pre-blink freeze (blink > 0.34f) switches smoothly to the open eye before lid drop corrupts Y
+ * v0.4.0 upgrades:
+ *  - HD 1280x720 camera stream with ~24 fps cap for crisp eyes & cool battery usage
+ *  - Smart Dynamic Face ROI Crop-Zoom:
+ *      * Full frame while hunting for a face
+ *      * Once locked, crops ONLY the smoothed face bounding box (+38% margin) before MediaPipe
+ *      * Gives ~3x-4x more effective pixels per eye with zero extra neural-net cost
+ *      * Back-projects ALL landmarks into full-frame [0..1] coords using result.timestampMs()
+ *      * Automatically widens/resets to full frame if face is lost or touches crop edge
+ *  - Live eyeNoiseNorm & headNoiseDeg telemetry for real-time noise diagnostics
+ *  - Thread-safe stability window & native Face Blendshapes
  */
 class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleOwner {
+
+    private data class CropRect(
+        val left: Float,
+        val top: Float,
+        val width: Float,
+        val height: Float,
+    ) {
+        val right: Float get() = left + width
+        val bottom: Float get() = top + height
+        val zoomFactor: Float get() = (1f / max(width, height).coerceAtLeast(0.25f)).coerceIn(1f, 4f)
+        val isCropped: Boolean get() = width < 0.96f || height < 0.96f
+
+        companion object {
+            val FULL = CropRect(0f, 0f, 1f, 1f)
+        }
+    }
 
     private val context = appContext.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -63,17 +84,35 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
     override val lifecycle: Lifecycle get() = lifecycleRegistry
 
     private val listeners = ConcurrentHashMap<String, (GazeSample) -> Unit>()
+    private val sentCrops = ConcurrentHashMap<Long, CropRect>()
+
     private var analysisExecutor: ExecutorService? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var faceLandmarker: FaceLandmarker? = null
 
     private val recentGaze = ArrayDeque<Pair<Float, Float>>(STABILITY_WINDOW + 2)
+    private val recentHead = ArrayDeque<Pair<Float, Float>>(STABILITY_WINDOW + 2)
 
     @Volatile
     private var isRunning = false
 
     @Volatile
+    private var faceCropEnabled = true
+
+    @Volatile
+    private var currentCrop: CropRect = CropRect.FULL
+
+    @Volatile
+    private var targetCrop: CropRect = CropRect.FULL
+
+    @Volatile
+    private var missedCroppedFrames = 0
+
+    @Volatile
     private var lastFrameTimestampMs = 0L
+
+    @Volatile
+    private var lastAnalyzedAtMs = 0L
 
     private val _status = MutableStateFlow(GazeStatusSnapshot())
     val status: StateFlow<GazeStatusSnapshot> = _status.asStateFlow()
@@ -82,25 +121,33 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
     val latestSample: StateFlow<GazeSample?> = _latestSample.asStateFlow()
 
     init {
-        mainHandler.post { lifecycleRegistry.currentState = Lifecycle.State.CREATED }
+        val setCreated: () -> Unit = { lifecycleRegistry.currentState = Lifecycle.State.CREATED }
+        mainHandler.post(setCreated)
+    }
+
+    fun setFaceCropEnabled(enabled: Boolean) {
+        faceCropEnabled = enabled
+        if (!enabled) {
+            currentCrop = CropRect.FULL
+            targetCrop = CropRect.FULL
+            missedCroppedFrames = 0
+        }
     }
 
     fun acquire(ownerId: String, onSample: (GazeSample) -> Unit) {
         listeners[ownerId] = onSample
-        mainHandler.post {
-            if (!isRunning) {
-                startInternal()
-            }
+        val maybeStart: () -> Unit = {
+            if (!isRunning) startInternal()
         }
+        mainHandler.post(maybeStart)
     }
 
     fun release(ownerId: String) {
         listeners.remove(ownerId)
-        mainHandler.post {
-            if (listeners.isEmpty() && isRunning) {
-                stopInternal()
-            }
+        val maybeStop: () -> Unit = {
+            if (listeners.isEmpty() && isRunning) stopInternal()
         }
+        mainHandler.post(maybeStop)
     }
 
     private fun startInternal() {
@@ -113,10 +160,17 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         }
 
         isRunning = true
-        synchronized(recentGaze) { recentGaze.clear() }
+        currentCrop = CropRect.FULL
+        targetCrop = CropRect.FULL
+        missedCroppedFrames = 0
+        sentCrops.clear()
+        synchronized(recentGaze) {
+            recentGaze.clear()
+            recentHead.clear()
+        }
         _status.value = GazeStatusSnapshot(
             state = GazeTrackerState.STARTING,
-            message = "Запуск камеры и нейросети…",
+            message = "Запуск HD-камеры и нейросети…",
         )
         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
 
@@ -173,10 +227,11 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
                 val provider = future.get()
                 cameraProvider = provider
 
+                // HD 1280x720 source so ROI crop-zoom yields crisp 3x-4x sharper eyes
                 val resSelector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
                         ResolutionStrategy(
-                            Size(640, 480),
+                            Size(1280, 720),
                             ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                         ),
                     )
@@ -200,7 +255,7 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
                 )
                 _status.value = GazeStatusSnapshot(
                     state = GazeTrackerState.NO_FACE,
-                    message = "Ищу лицо и глаза…",
+                    message = "Ищу лицо…",
                 )
             }.onFailure { e ->
                 Log.e(TAG, "CameraX bind failed", e)
@@ -221,7 +276,13 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         faceLandmarker = null
         runCatching { analysisExecutor?.shutdownNow() }
         analysisExecutor = null
-        synchronized(recentGaze) { recentGaze.clear() }
+        sentCrops.clear()
+        currentCrop = CropRect.FULL
+        targetCrop = CropRect.FULL
+        synchronized(recentGaze) {
+            recentGaze.clear()
+            recentHead.clear()
+        }
         val setCreated: () -> Unit = {
             if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                 lifecycleRegistry.currentState = Lifecycle.State.CREATED
@@ -240,18 +301,62 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
             imageProxy.close()
             return
         }
+        val uptime = SystemClock.uptimeMillis()
+        if (uptime - lastAnalyzedAtMs < MIN_FRAME_INTERVAL_MS) {
+            imageProxy.close()
+            return
+        }
+        lastAnalyzedAtMs = uptime
+
         try {
             val rawBitmap = imageProxy.toBitmap()
             val rot = imageProxy.imageInfo.rotationDegrees
-            val bitmap = if (rot != 0) {
+            val fullBitmap = if (rot != 0) {
                 val m = Matrix().apply { postRotate(rot.toFloat()) }
                 Bitmap.createBitmap(rawBitmap, 0, 0, rawBitmap.width, rawBitmap.height, m, true)
             } else {
                 rawBitmap
             }
-            val nowMs = max(SystemClock.uptimeMillis(), lastFrameTimestampMs + 1L)
+
+            // Smoothly chase the latest target crop box when ROI crop-zoom is enabled
+            val activeCrop = if (faceCropEnabled) {
+                val t = targetCrop
+                val c = currentCrop
+                val next = CropRect(
+                    left = c.left + (t.left - c.left) * CROP_SMOOTH_ALPHA,
+                    top = c.top + (t.top - c.top) * CROP_SMOOTH_ALPHA,
+                    width = c.width + (t.width - c.width) * CROP_SMOOTH_ALPHA,
+                    height = c.height + (t.height - c.height) * CROP_SMOOTH_ALPHA,
+                )
+                currentCrop = next
+                next
+            } else {
+                currentCrop = CropRect.FULL
+                targetCrop = CropRect.FULL
+                CropRect.FULL
+            }
+
+            val inputBitmap = if (activeCrop.isCropped) {
+                val pxL = (activeCrop.left * fullBitmap.width).toInt().coerceIn(0, fullBitmap.width - 64)
+                val pxT = (activeCrop.top * fullBitmap.height).toInt().coerceIn(0, fullBitmap.height - 64)
+                val pxW = (activeCrop.width * fullBitmap.width).toInt().coerceIn(64, fullBitmap.width - pxL)
+                val pxH = (activeCrop.height * fullBitmap.height).toInt().coerceIn(64, fullBitmap.height - pxT)
+                Bitmap.createBitmap(fullBitmap, pxL, pxT, pxW, pxH)
+            } else {
+                fullBitmap
+            }
+
+            val nowMs = max(uptime, lastFrameTimestampMs + 1L)
             lastFrameTimestampMs = nowMs
-            val mpImage = BitmapImageBuilder(bitmap).build()
+
+            // Store crop rect keyed by exact MediaPipe frame timestamp for lossless back-projection
+            if (sentCrops.size > 24) {
+                val cutoff = nowMs - 2000L
+                sentCrops.keys.removeIf { it < cutoff }
+            }
+            sentCrops[nowMs] = activeCrop
+
+            val mpImage = BitmapImageBuilder(inputBitmap).build()
             landmarker.detectAsync(mpImage, nowMs)
         } catch (t: Throwable) {
             Log.w(TAG, "Frame analysis skipped: ${t.message}")
@@ -261,17 +366,41 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
     }
 
     private fun handleResult(result: FaceLandmarkerResult) {
+        val ts = result.timestampMs()
+        val usedCrop = sentCrops.remove(ts) ?: currentCrop
         val faces = result.faceLandmarks()
+
         if (faces.isEmpty()) {
-            synchronized(recentGaze) { recentGaze.clear() }
+            if (usedCrop.isCropped) {
+                missedCroppedFrames += 1
+                if (missedCroppedFrames >= 2) {
+                    // Lost face inside zoomed crop — immediately reset to full frame to reacquire
+                    targetCrop = CropRect.FULL
+                    currentCrop = CropRect.FULL
+                    missedCroppedFrames = 0
+                }
+            }
+            synchronized(recentGaze) {
+                recentGaze.clear()
+                recentHead.clear()
+            }
             _status.value = GazeStatusSnapshot(
                 state = GazeTrackerState.NO_FACE,
                 message = "Лицо не найдено — посмотри в камеру",
+                zoomFactor = 1f,
+                isCropped = false,
             )
             return
         }
+
+        missedCroppedFrames = 0
         val lm = faces[0]
         if (lm.size <= 473) return
+
+        // Update next face ROI crop box in FULL-FRAME [0..1] coordinates
+        if (faceCropEnabled) {
+            updateTargetCrop(lm, usedCrop)
+        }
 
         var leftBlink = 0f
         var rightBlink = 0f
@@ -297,20 +426,24 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
             }
         }
 
-        // Inter-ocular outer distance (proxy for distance to front camera)
-        val lOut = lm[33]
-        val rOut = lm[263]
-        val eyeSpan = hypot(rOut.x() - lOut.x(), rOut.y() - lOut.y()).coerceIn(0.05f, 0.9f)
+        // Helper to back-project any landmark from cropped input back into full-frame [0..1]
+        fun fx(idx: Int): Float = usedCrop.left + lm[idx].x() * usedCrop.width
+        fun fy(idx: Int): Float = usedCrop.top + lm[idx].y() * usedCrop.height
 
-        // Head roll in image plane for roll-invariant iris coordinate frame
-        val rollRad = atan2((rOut.y() - lOut.y()).toDouble(), (rOut.x() - lOut.x()).toDouble())
+        val lOutX = fx(33); val lOutY = fy(33)
+        val rOutX = fx(263); val rOutY = fy(263)
+        val eyeSpan = hypot(rOutX - lOutX, rOutY - lOutY).coerceIn(0.05f, 0.9f)
+
+        // Head roll in image plane for roll-invariant iris frame (using full-frame geometry)
+        val rollRad = atan2((rOutY - lOutY).toDouble(), (rOutX - lOutX).toDouble())
         val cosR = cos(-rollRad).toFloat()
         val sinR = sin(-rollRad).toFloat()
 
+        // Iris ratios computed in cropped coords (ratios are scale-invariant and super crisp!)
         val leftEye = computeIrisRatioWidthNorm(lm, outerIdx = 33, innerIdx = 133, irisIdx = 468, cosR = cosR, sinR = sinR)
         val rightEye = computeIrisRatioWidthNorm(lm, outerIdx = 263, innerIdx = 362, irisIdx = 473, cosR = cosR, sinR = sinR)
 
-        // Pre-blink freeze: switch to the open eye before eyelid drop bends irisY
+        // Pre-blink freeze: switch to open eye before lid drop bends irisY
         val leftClosing = leftBlink > PRE_BLINK_THRESHOLD
         val rightClosing = rightBlink > PRE_BLINK_THRESHOLD
         val (irisX, irisY) = when {
@@ -332,15 +465,15 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
                 pitch = atan2(-m[9].toDouble(), m[10].toDouble()).toFloat().coerceIn(-1f, 1f)
             }
         } else {
-            val nose = lm[1]
-            val eyeMidX = (lOut.x() + rOut.x()) * 0.5f
-            val eyeMidY = (lOut.y() + rOut.y()) * 0.5f
-            val faceW = abs(rOut.x() - lOut.x()).coerceAtLeast(0.05f)
-            yaw = ((nose.x() - eyeMidX) / faceW).coerceIn(-1f, 1f)
-            pitch = ((nose.y() - eyeMidY) / faceW).coerceIn(-1f, 1f)
+            val noseX = fx(1); val noseY = fy(1)
+            val eyeMidX = (lOutX + rOutX) * 0.5f
+            val eyeMidY = (lOutY + rOutY) * 0.5f
+            val faceW = abs(rOutX - lOutX).coerceAtLeast(0.05f)
+            yaw = ((noseX - eyeMidX) / faceW).coerceIn(-1f, 1f)
+            pitch = ((noseY - eyeMidY) / faceW).coerceIn(-1f, 1f)
         }
 
-        val stability = updateStability(irisX, irisY)
+        val (stability, eyeStd, headStdDeg) = updateStabilityAndNoise(irisX, irisY, yaw, pitch)
 
         val sample = GazeSample(
             irisX = irisX,
@@ -367,15 +500,67 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         _latestSample.value = sample
         _status.value = GazeStatusSnapshot(
             state = GazeTrackerState.TRACKING,
-            message = "Глаза отслеживаются",
+            message = if (usedCrop.isCropped) {
+                "Лицо в фокусе (зум ${"%.1f".format(usedCrop.zoomFactor)}×)"
+            } else {
+                "Лицо поймано"
+            },
             leftBlink = leftBlink,
             rightBlink = rightBlink,
             eyeSpan = eyeSpan,
             stability = stability,
+            zoomFactor = usedCrop.zoomFactor,
+            isCropped = usedCrop.isCropped,
+            eyeNoiseNorm = eyeStd,
+            headNoiseDeg = headStdDeg,
         )
         listeners.values.forEach { cb ->
             runCatching { cb(sample) }
         }
+    }
+
+    private fun updateTargetCrop(lm: List<NormalizedLandmark>, usedCrop: CropRect) {
+        var minX = 1f
+        var maxX = 0f
+        var minY = 1f
+        var maxY = 0f
+        // Sample every 8th landmark for fast bounding box calculation (covers contour + chin + forehead)
+        var i = 0
+        while (i < 468 && i < lm.size) {
+            val x = lm[i].x()
+            val y = lm[i].y()
+            if (x < minX) minX = x
+            if (x > maxX) maxX = x
+            if (y < minY) minY = y
+            if (y > maxY) maxY = y
+            i += 8
+        }
+
+        // If face gets dangerously close to cropped border, expand smoothly to avoid losing tracking
+        val edgeClip = usedCrop.isCropped && (minX < 0.04f || maxX > 0.96f || minY < 0.04f || maxY > 0.96f)
+        if (edgeClip) {
+            targetCrop = CropRect.FULL
+            return
+        }
+
+        val fullMinX = usedCrop.left + minX * usedCrop.width
+        val fullMaxX = usedCrop.left + maxX * usedCrop.width
+        val fullMinY = usedCrop.top + minY * usedCrop.height
+        val fullMaxY = usedCrop.top + maxY * usedCrop.height
+
+        val faceW = (fullMaxX - fullMinX).coerceAtLeast(0.12f)
+        val faceH = (fullMaxY - fullMinY).coerceAtLeast(0.12f)
+        // Square-ish ROI with comfortable 38% breathing margin around forehead/cheeks
+        val side = (max(faceW, faceH) * 1.55f).coerceIn(MIN_CROP_SIDE, 1f)
+        if (side >= 0.90f) {
+            targetCrop = CropRect.FULL
+            return
+        }
+        val cx = (fullMinX + fullMaxX) * 0.5f
+        val cy = (fullMinY + fullMaxY) * 0.5f
+        val left = (cx - side * 0.5f).coerceIn(0f, 1f - side)
+        val top = (cy - side * 0.5f).coerceIn(0f, 1f - side)
+        targetCrop = CropRect(left, top, side, side)
     }
 
     /**
@@ -409,34 +594,49 @@ class MediaPipeGazeTracker private constructor(appContext: Context) : LifecycleO
         return rx to ry
     }
 
-    private fun updateStability(ix: Float, iy: Float): Float = synchronized(recentGaze) {
-        if (recentGaze.size >= STABILITY_WINDOW) {
-            recentGaze.removeFirst()
-        }
+    private fun updateStabilityAndNoise(
+        ix: Float,
+        iy: Float,
+        yaw: Float,
+        pitch: Float,
+    ): Triple<Float, Float, Float> = synchronized(recentGaze) {
+        if (recentGaze.size >= STABILITY_WINDOW) recentGaze.removeFirst()
+        if (recentHead.size >= STABILITY_WINDOW) recentHead.removeFirst()
         recentGaze.addLast(ix to iy)
-        if (recentGaze.size < 4) return@synchronized 0.5f
-        var sumX = 0.0
-        var sumY = 0.0
-        for ((x, y) in recentGaze) {
-            sumX += x
-            sumY += y
+        recentHead.addLast(yaw to pitch)
+        if (recentGaze.size < 4) return@synchronized Triple(0.5f, 0f, 0f)
+
+        val eyeStd = computeStd(recentGaze)
+        val headStdRad = computeStd(recentHead)
+        val headStdDeg = (headStdRad * 180.0 / PI).toFloat()
+        val stability = (1f - (eyeStd / 0.14f)).coerceIn(0f, 1f)
+        Triple(stability, eyeStd, headStdDeg)
+    }
+
+    private fun computeStd(window: ArrayDeque<Pair<Float, Float>>): Float {
+        var sx = 0.0
+        var sy = 0.0
+        for ((x, y) in window) {
+            sx += x; sy += y
         }
-        val meanX = sumX / recentGaze.size
-        val meanY = sumY / recentGaze.size
-        var varSum = 0.0
-        for ((x, y) in recentGaze) {
-            val dx = x - meanX
-            val dy = y - meanY
-            varSum += dx * dx + dy * dy
+        val mx = sx / window.size
+        val my = sy / window.size
+        var vs = 0.0
+        for ((x, y) in window) {
+            val dx = x - mx
+            val dy = y - my
+            vs += dx * dx + dy * dy
         }
-        val std = sqrt(varSum / recentGaze.size).toFloat()
-        (1f - (std / 0.14f)).coerceIn(0f, 1f)
+        return sqrt(vs / window.size).toFloat()
     }
 
     companion object {
         private const val TAG = "MediaPipeGaze"
         private const val PRE_BLINK_THRESHOLD = 0.34f
         private const val STABILITY_WINDOW = 10
+        private const val MIN_FRAME_INTERVAL_MS = 38L
+        private const val MIN_CROP_SIDE = 0.28f
+        private const val CROP_SMOOTH_ALPHA = 0.25f
 
         @Volatile
         private var instance: MediaPipeGazeTracker? = null

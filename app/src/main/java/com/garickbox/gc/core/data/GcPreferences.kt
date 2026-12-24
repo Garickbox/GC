@@ -46,6 +46,12 @@ class GcPreferences(private val context: Context) {
         val FACE_PROFILE = stringPreferencesKey("face_profile")
         val AUTO_BIAS_X = floatPreferencesKey("auto_bias_x")
         val AUTO_BIAS_Y = floatPreferencesKey("auto_bias_y")
+        val CURSOR_DRIVER = stringPreferencesKey("cursor_driver")
+        val FACE_CROP_ZOOM = booleanPreferencesKey("face_crop_zoom")
+        val NOSE_SPEED = floatPreferencesKey("nose_speed")
+        val NOSE_DEADZONE = floatPreferencesKey("nose_deadzone_deg")
+        val NOSE_INVERT_X = booleanPreferencesKey("nose_invert_x")
+        val NOSE_INVERT_Y = booleanPreferencesKey("nose_invert_y")
     }
 
     val configFlow: Flow<ModeConfig> = context.gcDataStore.data
@@ -87,6 +93,12 @@ class GcPreferences(private val context: Context) {
             prefs[Keys.MOUTH_SHIFT_SCROLL] = next.mouthShiftScrollEnabled
             prefs[Keys.JAW_OPEN_CLICK] = next.jawOpenClickEnabled
             prefs[Keys.BROW_UP_RECENTER] = next.browUpRecenterEnabled
+            prefs[Keys.CURSOR_DRIVER] = next.cursorDriver
+            prefs[Keys.FACE_CROP_ZOOM] = next.faceCropZoomEnabled
+            prefs[Keys.NOSE_SPEED] = next.noseSpeed
+            prefs[Keys.NOSE_DEADZONE] = next.noseDeadzoneDeg
+            prefs[Keys.NOSE_INVERT_X] = next.noseInvertX
+            prefs[Keys.NOSE_INVERT_Y] = next.noseInvertY
         }
     }
 
@@ -134,5 +146,11 @@ class GcPreferences(private val context: Context) {
         mouthShiftScrollEnabled = prefs[Keys.MOUTH_SHIFT_SCROLL] ?: true,
         jawOpenClickEnabled = prefs[Keys.JAW_OPEN_CLICK] ?: false,
         browUpRecenterEnabled = prefs[Keys.BROW_UP_RECENTER] ?: false,
+        cursorDriver = prefs[Keys.CURSOR_DRIVER] ?: "gaze",
+        faceCropZoomEnabled = prefs[Keys.FACE_CROP_ZOOM] ?: true,
+        noseSpeed = prefs[Keys.NOSE_SPEED] ?: 1.15f,
+        noseDeadzoneDeg = prefs[Keys.NOSE_DEADZONE] ?: 3.8f,
+        noseInvertX = prefs[Keys.NOSE_INVERT_X] ?: true,
+        noseInvertY = prefs[Keys.NOSE_INVERT_Y] ?: false,
     )
 }
