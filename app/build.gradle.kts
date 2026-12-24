@@ -12,10 +12,13 @@ android {
         applicationId = "com.garickbox.gc"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     buildTypes {
@@ -42,6 +45,10 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += listOf("task", "tflite")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -62,17 +69,14 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
 
     implementation("androidx.datastore:datastore-preferences:1.1.1")
 
-    // CameraX for Mode 2 (Gaze / Head-tracking) — completely on-device
+    // CameraX + MediaPipe Face Landmarker for Mode 2 (on-device Gaze & Wink tracking)
     implementation("androidx.camera:camera-core:1.4.1")
     implementation("androidx.camera:camera-camera2:1.4.1")
     implementation("androidx.camera:camera-lifecycle:1.4.1")
-
-    // Optional drop-in MediaPipe Face Landmarker (enable once face_landmarker.task is placed in assets):
-    // implementation("com.google.mediapipe:tasks-vision:0.10.18")
+    implementation("com.google.mediapipe:tasks-vision:0.10.18")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

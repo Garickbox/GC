@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -22,6 +23,7 @@ import com.garickbox.gc.core.service.GcForegroundService
 import com.garickbox.gc.feature.mode1.TouchpadControlSource
 import com.garickbox.gc.feature.mode2.GazeControlSource
 import com.garickbox.gc.feature.mode3.ExternalStubControlSource
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,21 +34,24 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Core accessibility execution engine:
- *  - Manages the FLAG_NOT_TOUCHABLE virtual cursor overlay (TYPE_ACCESSIBILITY_OVERLAY).
- *  - Dispatches real taps, long clicks, swipes and scrolls via dispatchGesture().
- *  - Falls back to AccessibilityNodeInfo ACTION_CLICK if dispatchGesture fails or is blocked.
- *  - Hosts ModeRegistry so ControlSources can be switched live without restarting the app.
+ * Core accessibility execution engine hardened against crashes:
+ * Every framework boundary (WindowManager, dispatchGesture, node traversal, FGS, coroutines)
+ * is guarded so an unexpected Android 13-16 runtime error never unbinds the service or flips
+ * the system Accessibility toggle OFF.
  */
 class GcAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Recovered from coroutine error", throwable)
+        _lastStatusMessage.value = "Восстановлено после ошибки: ${throwable.javaClass.simpleName}"
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
 
-    private lateinit var windowManager: WindowManager
-    private lateinit var preferences: GcPreferences
-    private lateinit var overlayRenderer: OverlayRenderer
-    private lateinit var modeRegistry: ModeRegistry
+    private var windowManager: WindowManager? = null
+    private var preferences: GcPreferences? = null
+    private var overlayRenderer: OverlayRenderer? = null
+    private var modeRegistry: ModeRegistry? = null
 
     private var activeSource: ControlSource? = null
     private var currentConfig = ModeConfig()
@@ -58,197 +63,237 @@ class GcAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
-        _isConnected.value = true
+        runCatching {
+            instance = this
+            _isConnected.value = true
 
-        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-        preferences = GcPreferences(this)
-        overlayRenderer = OverlayRenderer(this, windowManager)
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            val prefs = GcPreferences(applicationContext)
+            windowManager = wm
+            preferences = prefs
+            overlayRenderer = OverlayRenderer(this, wm)
+            touchpadSource = TouchpadControlSource(this, wm)
+            gazeSource = GazeControlSource(this, wm, prefs)
 
-        touchpadSource = TouchpadControlSource(this, windowManager)
-        gazeSource = GazeControlSource(this, preferences)
-        modeRegistry = ModeRegistry().apply {
-            register(touchpadSource!!)
-            register(gazeSource!!)
-            register(ExternalStubControlSource())
-        }
+            modeRegistry = ModeRegistry().apply {
+                register(touchpadSource!!)
+                register(gazeSource!!)
+                register(ExternalStubControlSource())
+            }
 
-        serviceScope.launch {
-            preferences.configFlow.collect { cfg ->
-                val modeChanged = cfg.activeModeId != currentConfig.activeModeId
-                currentConfig = cfg
-                overlayRenderer.applyConfig(cfg)
-                if (_isOverlayActive.value) {
-                    if (modeChanged) {
+            serviceScope.launch {
+                prefs.configFlow.collect { cfg ->
+                    val modeChanged = cfg.activeModeId != currentConfig.activeModeId
+                    currentConfig = cfg
+                    overlayRenderer?.applyConfig(cfg)
+                    activeSource?.updateConfig(cfg)
+                    if (modeChanged && _isOverlayActive.value) {
+                        val wantsCamera = modeRegistry?.get(cfg.activeModeId)?.requiresCamera == true
+                        GcForegroundService.startSafe(this@GcAccessibilityService, wantsCamera)
                         switchActiveSource(cfg.activeModeId)
-                    } else {
-                        activeSource?.updateConfig(cfg)
                     }
                 }
             }
+            _lastStatusMessage.value = "Сервис готов"
+        }.onFailure { e ->
+            Log.e(TAG, "onServiceConnected error", e)
+            _lastStatusMessage.value = "Ошибка инициализации: ${e.javaClass.simpleName}"
         }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Intentionally lightweight — no heavy node scanning on every system event
+    }
 
     override fun onInterrupt() {
         mainHandler.post { stopControl() }
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        runCatching { stopControl() }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        stopControl()
-        serviceScope.cancel()
+        runCatching { stopControl() }
+        runCatching { serviceScope.cancel() }
         if (instance === this) instance = null
         _isConnected.value = false
         super.onDestroy()
     }
 
-    fun availableModes(): List<ControlSource> =
-        if (::modeRegistry.isInitialized) modeRegistry.all() else emptyList()
+    fun availableModes(): List<ControlSource> = modeRegistry?.all() ?: emptyList()
 
     fun startControl(modeId: String? = null) {
-        if (!::overlayRenderer.isInitialized) return
-        val targetMode = modeId ?: currentConfig.activeModeId
-        if (targetMode != currentConfig.activeModeId) {
-            currentConfig = currentConfig.copy(activeModeId = targetMode)
-        }
-        overlayRenderer.attach(currentConfig)
-        switchActiveSource(targetMode)
-        _isOverlayActive.value = true
-        _lastStatusMessage.value = "Активно: ${activeSource?.title ?: targetMode}"
-
+        val renderer = overlayRenderer ?: return
         runCatching {
-            val useCamera = activeSource?.requiresCamera == true
-            startForegroundService(GcForegroundService.startIntent(this, useCamera))
+            val targetMode = modeId ?: currentConfig.activeModeId
+            if (targetMode != currentConfig.activeModeId) {
+                currentConfig = currentConfig.copy(activeModeId = targetMode)
+            }
+            val useCamera = modeRegistry?.get(targetMode)?.requiresCamera == true
+            GcForegroundService.startSafe(this, useCamera)
+            renderer.attach(currentConfig)
+            switchActiveSource(targetMode)
+            _isOverlayActive.value = true
+            _lastStatusMessage.value = "Активно: ${activeSource?.title ?: targetMode}"
+        }.onFailure { e ->
+            Log.e(TAG, "startControl failed", e)
+            _lastStatusMessage.value = "Не удалось запустить: ${e.javaClass.simpleName}"
         }
     }
 
     fun stopControl() {
-        activeSource?.stop()
+        runCatching { activeSource?.stop() }
         activeSource = null
         dragModeActive = false
         dragAnchor = null
-        if (::overlayRenderer.isInitialized) {
-            overlayRenderer.setDragMode(false)
-            overlayRenderer.setDwellProgress(0f)
-            overlayRenderer.detach()
+        runCatching {
+            overlayRenderer?.setDragMode(false)
+            overlayRenderer?.setTintMode("normal")
+            overlayRenderer?.setDwellProgress(0f)
+            overlayRenderer?.detach()
         }
         _isOverlayActive.value = false
         _lastStatusMessage.value = "Управление остановлено"
-        runCatching {
-            stopService(Intent(this, GcForegroundService::class.java))
-        }
+        GcForegroundService.stopSafe(this)
+    }
+
+    fun reloadCalibrationIfActive() {
+        gazeSource?.reloadCalibration()
     }
 
     private fun switchActiveSource(modeId: String) {
-        activeSource?.stop()
-        val next = modeRegistry.get(modeId) ?: modeRegistry.default() ?: return
+        runCatching { activeSource?.stop() }
+        overlayRenderer?.setTintMode("normal")
+        overlayRenderer?.setDwellProgress(0f)
+        val reg = modeRegistry ?: return
+        val next = reg.get(modeId) ?: reg.default() ?: return
         activeSource = next
-        next.start(serviceScope, currentConfig) { cmd ->
-            mainHandler.post { handleCommand(cmd) }
+        runCatching {
+            next.start(serviceScope, currentConfig) { cmd ->
+                mainHandler.post { handleCommand(cmd) }
+            }
+            _lastStatusMessage.value = "Режим: ${next.title}"
+        }.onFailure { e ->
+            Log.e(TAG, "switchActiveSource failed for $modeId", e)
+            _lastStatusMessage.value = "Ошибка режима $modeId: ${e.message}"
         }
-        _lastStatusMessage.value = "Режим: ${next.title}"
     }
 
     private fun handleCommand(cmd: ControlCommand) {
-        when (cmd) {
-            is ControlCommand.MoveDelta ->
-                overlayRenderer.moveDelta(cmd.dx, cmd.dy, currentConfig.cursorSpeed)
-
-            is ControlCommand.MoveTo ->
-                overlayRenderer.moveTo(cmd.x, cmd.y)
-
-            is ControlCommand.DwellProgress ->
-                overlayRenderer.setDwellProgress(cmd.progress)
-
-            ControlCommand.Click -> {
-                val pt = overlayRenderer.currentPoint
-                if (dragModeActive) {
-                    val anchor = dragAnchor
-                    if (anchor == null) {
-                        dragAnchor = pt
-                        _lastStatusMessage.value = "Перетаскивание: наведи цель и снова нажми Клик"
+        val renderer = overlayRenderer ?: return
+        runCatching {
+            when (cmd) {
+                is ControlCommand.MoveDelta ->
+                    renderer.moveDelta(cmd.dx, cmd.dy, currentConfig.cursorSpeed)
+                is ControlCommand.MoveTo ->
+                    renderer.moveTo(cmd.x, cmd.y)
+                is ControlCommand.DwellProgress ->
+                    renderer.setDwellProgress(cmd.progress)
+                is ControlCommand.CursorTint ->
+                    renderer.setTintMode(cmd.tint)
+                ControlCommand.Click -> {
+                    val pt = renderer.currentPoint
+                    if (dragModeActive) {
+                        val anchor = dragAnchor
+                        if (anchor == null) {
+                            dragAnchor = pt
+                            _lastStatusMessage.value = "Перетаскивание: наведи цель и кликни"
+                        } else {
+                            performSwipe(anchor, pt, 360L)
+                            dragAnchor = null
+                            dragModeActive = false
+                            renderer.setDragMode(false)
+                        }
                     } else {
-                        performSwipe(anchor, pt, 360L)
-                        dragAnchor = null
-                        dragModeActive = false
-                        overlayRenderer.setDragMode(false)
+                        performTapWithHiding(pt, 65L)
                     }
-                } else {
-                    performTapWithHiding(pt, 65L)
                 }
-            }
-
-            ControlCommand.DoubleClick -> {
-                val pt = overlayRenderer.currentPoint
-                performTapWithHiding(pt, 55L)
-                mainHandler.postDelayed({ performTapWithHiding(pt, 55L) }, 140L)
-            }
-
-            ControlCommand.LongClick -> {
-                performTapWithHiding(overlayRenderer.currentPoint, 650L)
-            }
-
-            is ControlCommand.Swipe ->
-                performSwipe(cmd.from, cmd.to, cmd.durationMs)
-
-            is ControlCommand.Scroll -> performScroll(cmd.direction)
-
-            ControlCommand.ToggleDragMode -> {
-                dragModeActive = !dragModeActive
-                dragAnchor = if (dragModeActive) overlayRenderer.currentPoint else null
-                overlayRenderer.setDragMode(dragModeActive)
-                _lastStatusMessage.value = if (dragModeActive) {
-                    "Режим перетаскивания включён"
-                } else {
-                    "Режим перетаскивания выключен"
+                ControlCommand.DoubleClick -> {
+                    val pt = renderer.currentPoint
+                    performTapWithHiding(pt, 55L)
+                    mainHandler.postDelayed({ performTapWithHiding(pt, 55L) }, 140L)
                 }
+                ControlCommand.LongClick -> {
+                    performTapWithHiding(renderer.currentPoint, 650L)
+                }
+                is ControlCommand.Swipe ->
+                    performSwipe(cmd.from, cmd.to, cmd.durationMs)
+                is ControlCommand.Scroll -> performScroll(cmd.direction)
+                ControlCommand.ToggleDragMode -> {
+                    dragModeActive = !dragModeActive
+                    dragAnchor = if (dragModeActive) renderer.currentPoint else null
+                    renderer.setDragMode(dragModeActive)
+                    _lastStatusMessage.value = if (dragModeActive) {
+                        "Режим перетаскивания включён"
+                    } else {
+                        "Режим перетаскивания выключен"
+                    }
+                }
+                ControlCommand.HideControls -> stopControl()
             }
-
-            ControlCommand.HideControls -> stopControl()
+        }.onFailure { e ->
+            Log.e(TAG, "handleCommand error for $cmd", e)
         }
     }
 
     private fun performTapWithHiding(pt: CursorPoint, durationMs: Long) {
-        val hid = touchpadSource?.temporarilyHideIfCovering(pt) == true
+        val hidPad = touchpadSource?.temporarilyHideIfCovering(pt) == true
+        val hidGaze = gazeSource?.temporarilyHideIfCovering(pt) == true
+        val restoreAll = {
+            if (hidPad) touchpadSource?.restoreVisibility()
+            if (hidGaze) gazeSource?.restoreVisibility()
+        }
         val exec = {
-            val path = Path().apply { moveTo(pt.x, pt.y) }
-            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
-            val gesture = GestureDescription.Builder().addStroke(stroke).build()
-            val ok = dispatchGesture(
-                gesture,
-                object : GestureResultCallback() {
-                    override fun onCompleted(gestureDescription: GestureDescription?) {
-                        if (hid) touchpadSource?.restoreVisibility()
-                    }
+            runCatching {
+                val path = Path().apply { moveTo(pt.x, pt.y) }
+                val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                val ok = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            restoreAll()
+                        }
 
-                    override fun onCancelled(gestureDescription: GestureDescription?) {
-                        if (hid) touchpadSource?.restoreVisibility()
-                        tryNodeClickFallback(pt)
-                    }
-                },
-                mainHandler,
-            )
-            if (!ok) {
-                if (hid) touchpadSource?.restoreVisibility()
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            restoreAll()
+                            tryNodeClickFallback(pt)
+                        }
+                    },
+                    mainHandler,
+                )
+                if (!ok) {
+                    restoreAll()
+                    tryNodeClickFallback(pt)
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "dispatchGesture failed: ${e.message}")
+                restoreAll()
                 tryNodeClickFallback(pt)
             }
         }
-        if (hid) mainHandler.postDelayed(exec, 45L) else exec()
+        if (hidPad || hidGaze) mainHandler.postDelayed(exec, 45L) else exec()
     }
 
     private fun performSwipe(from: CursorPoint, to: CursorPoint, durationMs: Long) {
-        val path = Path().apply {
-            moveTo(from.x, from.y)
-            lineTo(to.x, to.y)
+        runCatching {
+            val path = Path().apply {
+                moveTo(from.x, from.y)
+                lineTo(to.x, to.y)
+            }
+            val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 1200L))
+            val gesture = GestureDescription.Builder().addStroke(stroke).build()
+            dispatchGesture(gesture, null, mainHandler)
+        }.onFailure { e ->
+            Log.w(TAG, "performSwipe failed: ${e.message}")
         }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(80L, 1200L))
-        val gesture = GestureDescription.Builder().addStroke(stroke).build()
-        dispatchGesture(gesture, null, mainHandler)
     }
 
     private fun performScroll(direction: ScrollDirection) {
-        val b = overlayRenderer.screenBounds()
+        val renderer = overlayRenderer ?: return
+        val b = renderer.screenBounds()
         val cx = b.width() * 0.5f
         val cy = b.height() * 0.5f
         val dy = b.height() * 0.28f
@@ -262,35 +307,43 @@ class GcAccessibilityService : AccessibilityService() {
         performSwipe(from, to, 280L)
     }
 
-    /**
-     * Fallback for Android 14-16 sensitive views or cancelled gestures:
-     * walk the active window node tree and invoke ACTION_CLICK on the smallest hit node.
-     */
     private fun tryNodeClickFallback(pt: CursorPoint) {
-        val root = rootInActiveWindow ?: return
-        val target = findClickableNodeAt(root, pt.x.toInt(), pt.y.toInt())
-        if (target != null) {
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            _lastStatusMessage.value = "Клик выполнен через fallback ACTION_CLICK"
-        } else {
-            _lastStatusMessage.value = "Система заблокировала жест в этой области"
+        runCatching {
+            val root = rootInActiveWindow ?: return
+            val target = findClickableNodeAt(root, pt.x.toInt(), pt.y.toInt(), 0)
+            if (target != null) {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                _lastStatusMessage.value = "Клик через fallback ACTION_CLICK"
+            } else {
+                _lastStatusMessage.value = "Система заблокировала жест в этой области"
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "Node fallback error: ${e.message}")
         }
     }
 
-    private fun findClickableNodeAt(node: AccessibilityNodeInfo, x: Int, y: Int): AccessibilityNodeInfo? {
+    private fun findClickableNodeAt(
+        node: AccessibilityNodeInfo,
+        x: Int,
+        y: Int,
+        depth: Int,
+    ): AccessibilityNodeInfo? {
+        if (depth > 24) return null
         val rect = Rect()
-        node.getBoundsInScreen(rect)
+        runCatching { node.getBoundsInScreen(rect) }.onFailure { return null }
         if (!rect.contains(x, y)) return null
-
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val hit = findClickableNodeAt(child, x, y)
+        val count = node.childCount.coerceAtMost(64)
+        for (i in 0 until count) {
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            val hit = findClickableNodeAt(child, x, y, depth + 1)
             if (hit != null) return hit
         }
         return if (node.isClickable) node else null
     }
 
     companion object {
+        private const val TAG = "GcAccessibility"
+
         @Volatile
         var instance: GcAccessibilityService? = null
             private set

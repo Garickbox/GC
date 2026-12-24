@@ -29,6 +29,13 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Download MediaPipe Face Landmarker model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fSL --retry 3             -o app/src/main/assets/face_landmarker.task             "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
+          ls -lh app/src/main/assets/face_landmarker.task
+          test $(stat -c%s app/src/main/assets/face_landmarker.task) -gt 1000000
+
       - name: Run unit tests
         run: gradle testDebugUnitTest --stacktrace
 

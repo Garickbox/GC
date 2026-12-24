@@ -2,50 +2,122 @@ package com.garickbox.gc.feature.mode2
 
 import com.garickbox.gc.core.model.CalibrationPair
 import com.garickbox.gc.core.model.GazeCalibrationModel
+import com.garickbox.gc.core.model.GazeSample
 import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+
+data class CalibrationFitReport(
+    val model: GazeCalibrationModel,
+    val pointErrorsPx: List<Float>,
+    val flaggedIndices: List<Int>,
+    val medianErrorPx: Float,
+    val avgErrorPx: Float,
+)
 
 /**
- * Ridge-regularized least-squares solver mapping [1, irisX, irisY, headYaw, headPitch]
- * to screen coordinates (x, y). Unlike Matrix.setPolyToPoly (max 4 points), this
- * cleanly fits 5-9 calibration points and accounts for head pose compensation.
+ * 20+ point quadratic ridge-regularized least-squares calibrator.
+ * Features: [1, irisX, irisY, headYaw, headPitch, irisX^2, irisY^2, irisX*irisY]
+ * Automatically detects disputed/outlier points so the user only recalibrates weak dots.
  */
 object GazeCalibrator {
+    private const val FEATURES = 8
+    const val MIN_POINTS = 20
 
-    private const val FEATURES = 5
+    fun defaultGrid20(): List<Pair<Float, Float>> {
+        val xs = listOf(0.09f, 0.36f, 0.64f, 0.91f)
+        val ys = listOf(0.10f, 0.30f, 0.50f, 0.70f, 0.90f)
+        val out = ArrayList<Pair<Float, Float>>(20)
+        ys.forEachIndexed { row, y ->
+            val rowXs = if (row % 2 == 0) xs else xs.reversed()
+            for (x in rowXs) out.add(x to y)
+        }
+        return out
+    }
 
-    fun fit(pairs: List<CalibrationPair>, lambda: Double = 1e-3): GazeCalibrationModel? {
-        if (pairs.size < 4) return null
+    fun medianSample(samples: List<GazeSample>): GazeSample? {
+        if (samples.isEmpty()) return null
+        fun medianOf(values: List<Float>): Float {
+            val sorted = values.sorted()
+            val mid = sorted.size / 2
+            return if (sorted.size % 2 == 1) sorted[mid] else (sorted[mid - 1] + sorted[mid]) * 0.5f
+        }
+        return GazeSample(
+            irisX = medianOf(samples.map { it.irisX }),
+            irisY = medianOf(samples.map { it.irisY }),
+            headYaw = medianOf(samples.map { it.headYaw }),
+            headPitch = medianOf(samples.map { it.headPitch }),
+        )
+    }
 
-        val ata = Array(FEATURES) { DoubleArray(FEATURES) }
-        val atbx = DoubleArray(FEATURES)
-        val atby = DoubleArray(FEATURES)
+    fun fit(pairs: List<CalibrationPair>, lambda: Double = 2e-3): GazeCalibrationModel? =
+        fitAndEvaluate(pairs, lambda)?.model
+
+    fun fitAndEvaluate(
+        pairs: List<CalibrationPair>,
+        lambda: Double = 2e-3,
+    ): CalibrationFitReport? {
+        if (pairs.size < 8) return null
+        val useFeatures = if (pairs.size >= 12) FEATURES else 5
+
+        val ata = Array(useFeatures) { DoubleArray(useFeatures) }
+        val atbx = DoubleArray(useFeatures)
+        val atby = DoubleArray(useFeatures)
 
         for (p in pairs) {
-            val f = doubleArrayOf(
-                1.0,
-                p.sample.irisX.toDouble(),
-                p.sample.irisY.toDouble(),
-                p.sample.headYaw.toDouble(),
-                p.sample.headPitch.toDouble(),
-            )
+            val f = featuresFor(p.sample, useFeatures)
             val tx = p.targetX.toDouble()
             val ty = p.targetY.toDouble()
-            for (i in 0 until FEATURES) {
+            for (i in 0 until useFeatures) {
                 atbx[i] += f[i] * tx
                 atby[i] += f[i] * ty
-                for (j in 0 until FEATURES) {
+                for (j in 0 until useFeatures) {
                     ata[i][j] += f[i] * f[j]
                 }
             }
         }
-
-        // Ridge regularization on non-bias weights avoids singular matrices
-        for (i in 1 until FEATURES) ata[i][i] += lambda
+        for (i in 1 until useFeatures) ata[i][i] += lambda
         ata[0][0] += 1e-6
 
         val wx = solveGaussian(ata.map { it.copyOf() }.toTypedArray(), atbx.copyOf()) ?: return null
         val wy = solveGaussian(ata.map { it.copyOf() }.toTypedArray(), atby.copyOf()) ?: return null
-        return GazeCalibrationModel(wx, wy, pairs.size)
+
+        val rawModel = GazeCalibrationModel(wx, wy, pairs.size, 0f)
+        val errors = pairs.map { p ->
+            val pred = rawModel.map(p.sample)
+            hypot(pred.x - p.targetX, pred.y - p.targetY)
+        }
+        val sortedErr = errors.sorted()
+        val medianErr = sortedErr[sortedErr.size / 2]
+        val avgErr = if (errors.isNotEmpty()) errors.sum() / errors.size else 0f
+
+        val threshold = max(110f, medianErr * 1.75f)
+        val flagged = errors.mapIndexedNotNull { idx, err ->
+            if (err > threshold) idx to err else null
+        }.sortedByDescending { it.second }
+            .take(6)
+            .map { it.first }
+            .sorted()
+
+        return CalibrationFitReport(
+            model = rawModel.copy(avgErrorPx = avgErr),
+            pointErrorsPx = errors,
+            flaggedIndices = flagged,
+            medianErrorPx = medianErr,
+            avgErrorPx = avgErr,
+        )
+    }
+
+    private fun featuresFor(s: GazeSample, count: Int): DoubleArray {
+        val ix = s.irisX.toDouble()
+        val iy = s.irisY.toDouble()
+        val hy = s.headYaw.toDouble()
+        val hp = s.headPitch.toDouble()
+        return if (count == 8) {
+            doubleArrayOf(1.0, ix, iy, hy, hp, ix * ix, iy * iy, ix * iy)
+        } else {
+            doubleArrayOf(1.0, ix, iy, hy, hp)
+        }
     }
 
     private fun solveGaussian(a: Array<DoubleArray>, b: DoubleArray): DoubleArray? {
@@ -76,7 +148,6 @@ object GazeCalibrator {
                 b[row] -= factor * b[col]
             }
         }
-
         val x = DoubleArray(n)
         for (row in n - 1 downTo 0) {
             var sum = b[row]

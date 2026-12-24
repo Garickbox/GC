@@ -33,13 +33,18 @@ class OverlayRenderer(
         private set
 
     fun screenBounds(): Rect {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            windowManager.currentWindowMetrics.bounds
-        } else {
-            val dm = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            val size = Point().also { windowManager.defaultDisplay.getRealSize(it) }
-            Rect(0, 0, size.x.coerceAtLeast(dm.widthPixels), size.y.coerceAtLeast(dm.heightPixels))
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                windowManager.currentWindowMetrics.bounds
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                val size = Point().also { windowManager.defaultDisplay.getRealSize(it) }
+                Rect(0, 0, size.x.coerceAtLeast(dm.widthPixels), size.y.coerceAtLeast(dm.heightPixels))
+            }
+        }.getOrElse {
+            val dm = context.resources.displayMetrics
+            Rect(0, 0, dm.widthPixels.coerceAtLeast(720), dm.heightPixels.coerceAtLeast(1280))
         }
     }
 
@@ -84,17 +89,19 @@ class OverlayRenderer(
     }
 
     fun applyConfig(config: ModeConfig) {
-        val density = context.resources.displayMetrics.density
-        cursorView?.let { v ->
-            v.cursorRadiusPx = (config.cursorSizeDp * density) * 0.5f
-            v.cursorAlpha = config.cursorAlpha
+        runCatching {
+            val density = context.resources.displayMetrics.density
+            cursorView?.let { v ->
+                v.cursorRadiusPx = (config.cursorSizeDp * density) * 0.5f
+                v.cursorAlpha = config.cursorAlpha
+            }
+            val s = config.smoothingStrength.coerceIn(0f, 1f).toDouble()
+            val cutoff = 3.0 - s * 2.2
+            filterX.minCutoff = cutoff
+            filterY.minCutoff = cutoff
+            filterX.beta = 0.06 - s * 0.042
+            filterY.beta = filterX.beta
         }
-        // Higher smoothingStrength -> lower cutoff -> steadier cursor
-        val cutoff = 3.0 - config.smoothingStrength.coerceIn(0f, 1f) * 2.1
-        filterX.minCutoff = cutoff
-        filterY.minCutoff = cutoff
-        filterX.beta = 0.06 - config.smoothingStrength.coerceIn(0f, 1f) * 0.04
-        filterY.beta = filterX.beta
     }
 
     fun moveDelta(dx: Float, dy: Float, speed: Float) {
@@ -117,6 +124,10 @@ class OverlayRenderer(
 
     fun setDragMode(active: Boolean) {
         cursorView?.dragModeActive = active
+    }
+
+    fun setTintMode(tint: String) {
+        cursorView?.tintMode = tint
     }
 
     private fun applyFilteredPosition() {

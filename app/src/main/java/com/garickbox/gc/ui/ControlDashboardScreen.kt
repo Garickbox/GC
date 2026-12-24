@@ -37,6 +37,8 @@ fun ControlDashboardScreen(
     isOverlayActive: Boolean,
     statusMessage: String,
     calibrationPoints: Int?,
+    calibrationErrorPx: Float?,
+    gazeTrackerMessage: String,
     onSelectMode: (String) -> Unit,
     onToggleOverlay: () -> Unit,
     onUpdateConfig: ((ModeConfig) -> ModeConfig) -> Unit,
@@ -51,9 +53,21 @@ fun ControlDashboardScreen(
     }
 
     val modes = listOf(
-        Triple("mode1_touchpad", "Режим 1 · Тачпад", "Работает поверх всех приложений прямо сейчас"),
-        Triple("mode2_gaze", "Режим 2 · Взгляд (Gaze)", "CameraX + калибровка 5–9 точек + dwell-клик"),
-        Triple("mode3_external", "Режим 3 · Голос / Пульт", "Заготовка расширения через ModeRegistry"),
+        Triple(
+            "mode1_touchpad",
+            "Режим 1 · Курсор (Тачпад)",
+            "Плавающий тачпад поверх всех приложений: клик, 2×, долгий, прокрутка и перетаскивание.",
+        ),
+        Triple(
+            "mode2_gaze",
+            "Режим 2 · Взгляд (MediaPipe)",
+            "Трекинг глаз on-device: 20 точек калибровки (автозахват 2 сек), клик левым глазом, пауза правым.",
+        ),
+        Triple(
+            "mode3_external",
+            "Режим 3 · Голос / Пульт (шаблон)",
+            "Заготовка расширения в ModeRegistry без переписывания ядра.",
+        ),
     )
 
     Column(
@@ -69,9 +83,9 @@ fun ControlDashboardScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "GC · Управление",
+                    text = "GC Control",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,
@@ -106,7 +120,6 @@ fun ControlDashboardScreen(
             }
         }
 
-        // Primary Start / Stop CTA
         Button(
             onClick = {
                 if (config.activeModeId == "mode2_gaze" && !perms.cameraGranted && !isOverlayActive) {
@@ -128,7 +141,7 @@ fun ControlDashboardScreen(
             )
         }
 
-        // Mode switcher (driven by ModeRegistry IDs)
+        // Mode switcher
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Режим управления", fontWeight = FontWeight.Bold, color = Color.White)
@@ -161,14 +174,71 @@ fun ControlDashboardScreen(
                     }
                 }
                 if (config.activeModeId == "mode2_gaze") {
-                    OutlinedButton(onClick = onOpenCalibration, modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            if (calibrationPoints != null) {
-                                "Перекалибровать взгляд (сохранено $calibrationPoints точек)"
+                    Text(
+                        text = "Камера: $gazeTrackerMessage",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF94A3B8),
+                    )
+                    Button(
+                        onClick = {
+                            if (!perms.cameraGranted) {
+                                cameraLauncher.launch(Manifest.permission.CAMERA)
                             } else {
-                                "Запустить калибровку взгляда (5 точек)"
+                                onOpenCalibration()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFF34D399),
+                            contentColor = Color(0xFF04101E),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (calibrationPoints != null) {
+                                val err = calibrationErrorPx?.let { " · ~${it.toInt()} px" } ?: ""
+                                "Перекалибровать ($calibrationPoints точек$err)"
+                            } else {
+                                "Калибровка взгляда (20 точек · авто 2 сек)"
                             },
+                            fontWeight = FontWeight.Bold,
                         )
+                    }
+                }
+            }
+        }
+
+        // Eye gestures card (Mode 2)
+        if (config.activeModeId == "mode2_gaze") {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Жесты глаз (Режим 2)", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text(
+                        "Короткое закрытие левого = Клик · долгое (0.75 с) = Долгий клик · оба глаза вместе игнорируются как моргание.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF94A3B8),
+                    )
+                    ToggleRow("Клик закрытием левого глаза", config.leftEyeClickEnabled) { c ->
+                        onUpdateConfig { it.copy(leftEyeClickEnabled = c) }
+                    }
+                    ToggleRow("Пауза курсора правым глазом (0.5 с)", config.rightEyePauseEnabled) { c ->
+                        onUpdateConfig { it.copy(rightEyePauseEnabled = c) }
+                    }
+                    ToggleRow("Поменять левый / правый глаз", config.swapEyes) { c ->
+                        onUpdateConfig { it.copy(swapEyes = c) }
+                    }
+                    ToggleRow("Автоскролл взглядом у края экрана", config.edgeScrollEnabled) { c ->
+                        onUpdateConfig { it.copy(edgeScrollEnabled = c) }
+                    }
+                    ToggleRow("Dwell-клик (дополнительно)", config.dwellClickEnabled) { c ->
+                        onUpdateConfig { it.copy(dwellClickEnabled = c) }
+                    }
+                    LabeledSlider(
+                        "Чувствительность закрытия глаза",
+                        "${(config.blinkThreshold * 100).toInt()}%",
+                        config.blinkThreshold,
+                        0.35f..0.78f,
+                    ) { v ->
+                        onUpdateConfig { it.copy(blinkThreshold = v) }
                     }
                 }
             }
@@ -184,25 +254,16 @@ fun ControlDashboardScreen(
                 LabeledSlider("Прозрачность", "${(config.cursorAlpha * 100).toInt()}%", config.cursorAlpha, 0.3f..1f) { v ->
                     onUpdateConfig { it.copy(cursorAlpha = v) }
                 }
-                LabeledSlider("Скорость", "${"%.1f".format(config.cursorSpeed)}×", config.cursorSpeed, 0.6f..3.0f) { v ->
+                LabeledSlider("Скорость (Режим 1)", "${"%.1f".format(config.cursorSpeed)}×", config.cursorSpeed, 0.6f..3.0f) { v ->
                     onUpdateConfig { it.copy(cursorSpeed = v) }
                 }
                 LabeledSlider("Сглаживание (One Euro)", "${(config.smoothingStrength * 100).toInt()}%", config.smoothingStrength, 0f..1f) { v ->
                     onUpdateConfig { it.copy(smoothingStrength = v) }
                 }
-                LabeledSlider("Dwell-клик (Режим 2)", "${config.dwellClickMs} мс", config.dwellClickMs.toFloat(), 800f..3000f) { v ->
-                    onUpdateConfig { it.copy(dwellClickMs = v.toLong()) }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Клик морганием (Режим 2)", style = MaterialTheme.typography.bodySmall)
-                    Switch(
-                        checked = config.blinkClickEnabled,
-                        onCheckedChange = { checked -> onUpdateConfig { it.copy(blinkClickEnabled = checked) } },
-                    )
+                if (config.dwellClickEnabled) {
+                    LabeledSlider("Время dwell-клика", "${config.dwellClickMs} мс", config.dwellClickMs.toFloat(), 800f..3000f) { v ->
+                        onUpdateConfig { it.copy(dwellClickMs = v.toLong()) }
+                    }
                 }
             }
         }
@@ -212,6 +273,18 @@ fun ControlDashboardScreen(
             style = MaterialTheme.typography.bodySmall,
             color = Color(0xFF94A3B8),
         )
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = Color(0xFFE2E8F0), modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 

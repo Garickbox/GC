@@ -5,6 +5,7 @@ import com.garickbox.gc.core.control.ModeRegistry
 import com.garickbox.gc.core.control.OneEuroFilter
 import com.garickbox.gc.core.model.CalibrationPair
 import com.garickbox.gc.core.model.ControlCommand
+import com.garickbox.gc.core.model.GazeCalibrationModel
 import com.garickbox.gc.core.model.GazeSample
 import com.garickbox.gc.core.model.ModeConfig
 import com.garickbox.gc.feature.mode2.GazeCalibrator
@@ -44,18 +45,44 @@ class CoreLogicTest {
     }
 
     @Test
-    fun gazeCalibratorFitsFivePointsAccurately() {
-        val pairs = listOf(
-            CalibrationPair(GazeSample(-1f, -1f), 100f, 200f),
-            CalibrationPair(GazeSample(1f, -1f), 900f, 200f),
-            CalibrationPair(GazeSample(0f, 0f), 500f, 600f),
-            CalibrationPair(GazeSample(-1f, 1f), 100f, 1000f),
-            CalibrationPair(GazeSample(1f, 1f), 900f, 1000f),
+    fun gazeCalibratorFits20PointsAndFlagsOutlier() {
+        val grid = GazeCalibrator.defaultGrid20()
+        assertEquals(20, grid.size)
+        val pairs = grid.mapIndexed { idx, (nx, ny) ->
+            val bad = if (idx == 7) 0.85f else 0f // Inject one bad reading
+            CalibrationPair(
+                sample = GazeSample(
+                    irisX = nx * 2f - 1f + bad,
+                    irisY = ny * 2f - 1f,
+                    headYaw = 0f,
+                    headPitch = 0f,
+                ),
+                targetX = nx * 1080f,
+                targetY = ny * 2400f,
+                normX = nx,
+                normY = ny,
+            )
+        }
+        val report = GazeCalibrator.fitAndEvaluate(pairs)
+        assertNotNull(report)
+        assertTrue("Outlier index 7 should be flagged: ${report!!.flaggedIndices}", 7 in report.flaggedIndices)
+        val serialized = report.model.serialize()
+        val restored = GazeCalibrationModel.deserialize(serialized)
+        assertNotNull(restored)
+        assertEquals(20, restored!!.pointCount)
+    }
+
+    @Test
+    fun medianSampleRejectsBlinkSpike() {
+        val samples = listOf(
+            GazeSample(0.10f, 0.20f),
+            GazeSample(0.11f, 0.21f),
+            GazeSample(0.95f, 0.99f), // single spike
+            GazeSample(0.09f, 0.19f),
+            GazeSample(0.10f, 0.20f),
         )
-        val model = GazeCalibrator.fit(pairs)
-        assertNotNull(model)
-        val pred = model!!.map(GazeSample(0f, 0f))
-        assertTrue("Center X error too high: ${pred.x}", abs(pred.x - 500f) < 5f)
-        assertTrue("Center Y error too high: ${pred.y}", abs(pred.y - 600f) < 5f)
+        val m = GazeCalibrator.medianSample(samples)!!
+        assertTrue(abs(m.irisX - 0.10f) < 0.02f)
+        assertTrue(abs(m.irisY - 0.20f) < 0.02f)
     }
 }

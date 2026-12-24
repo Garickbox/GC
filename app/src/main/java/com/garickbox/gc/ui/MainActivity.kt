@@ -12,7 +12,6 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
-import androidx.compose.ui.Modifier
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -20,6 +19,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -27,6 +27,8 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.garickbox.gc.core.data.GcPreferences
 import com.garickbox.gc.core.inject.GcAccessibilityService
 import com.garickbox.gc.core.model.ModeConfig
+import com.garickbox.gc.core.service.GcForegroundService
+import com.garickbox.gc.feature.mode2.MediaPipeGazeTracker
 import com.garickbox.gc.ui.theme.GcTheme
 import kotlinx.coroutines.launch
 
@@ -48,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 val connected by GcAccessibilityService.isConnected.collectAsState()
                 val overlayActive by GcAccessibilityService.isOverlayActive.collectAsState()
                 val statusMsg by GcAccessibilityService.lastStatusMessage.collectAsState()
+                val gazeStatus by remember { MediaPipeGazeTracker.shared(applicationContext) }.status.collectAsState()
 
                 var perms by remember { mutableStateOf(readPermissions()) }
                 var route by remember {
@@ -72,52 +75,67 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     when (route) {
-                    AppRoute.ONBOARDING -> OnboardingScreen(
-                        perms = perms,
-                        onRefresh = { perms = readPermissions() },
-                        onContinue = {
-                            perms = readPermissions()
-                            route = AppRoute.DASHBOARD
-                        },
-                    )
-
-                    AppRoute.DASHBOARD -> ControlDashboardScreen(
-                        perms = perms,
-                        config = config,
-                        isServiceConnected = connected,
-                        isOverlayActive = overlayActive,
-                        statusMessage = statusMsg,
-                        calibrationPoints = calibration?.pointCount,
-                        onSelectMode = { modeId ->
-                            scope.launch {
-                                preferences.updateConfig { it.copy(activeModeId = modeId) }
-                            }
-                        },
-                        onToggleOverlay = {
-                            val svc = GcAccessibilityService.instance
-                            if (svc != null) {
-                                if (overlayActive) svc.stopControl() else svc.startControl(config.activeModeId)
-                            } else {
-                                route = AppRoute.ONBOARDING
-                            }
-                        },
-                        onUpdateConfig = { transform ->
-                            scope.launch { preferences.updateConfig(transform) }
-                        },
-                        onOpenOnboarding = { route = AppRoute.ONBOARDING },
-                        onOpenCalibration = { route = AppRoute.CALIBRATION },
-                        onCameraGranted = { perms = readPermissions() },
-                    )
-
-                    AppRoute.CALIBRATION -> CalibrationScreen(
-                        onSave = { model ->
-                            scope.launch {
-                                preferences.saveCalibration(model)
+                        AppRoute.ONBOARDING -> OnboardingScreen(
+                            perms = perms,
+                            onRefresh = { perms = readPermissions() },
+                            onContinue = {
+                                perms = readPermissions()
                                 route = AppRoute.DASHBOARD
-                            }
-                        },
-                        onCancel = { route = AppRoute.DASHBOARD },
-                    )
+                            },
+                        )
+
+                        AppRoute.DASHBOARD -> ControlDashboardScreen(
+                            perms = perms,
+                            config = config,
+                            isServiceConnected = connected,
+                            isOverlayActive = overlayActive,
+                            statusMessage = statusMsg,
+                            calibrationPoints = calibration?.pointCount,
+                            calibrationErrorPx = calibration?.avgErrorPx,
+                            gazeTrackerMessage = gazeStatus.message,
+                            onSelectMode = { modeId ->
+                                scope.launch {
+                                    preferences.updateConfig { it.copy(activeModeId = modeId) }
+                                }
+                            },
+                            onToggleOverlay = {
+                                val svc = GcAccessibilityService.instance
+                                if (svc != null) {
+                                    if (overlayActive) {
+                                        svc.stopControl()
+                                    } else {
+                                        // Start FGS from FOREGROUND Activity so Android 14+ grants while-in-use camera access
+                                        val useCam = config.activeModeId == "mode2_gaze" && perms.cameraGranted
+                                        GcForegroundService.startSafe(this@MainActivity, useCam)
+                                        svc.startControl(config.activeModeId)
+                                    }
+                                } else {
+                                    route = AppRoute.ONBOARDING
+                                }
+                            },
+                            onUpdateConfig = { transform ->
+                                scope.launch { preferences.updateConfig(transform) }
+                            },
+                            onOpenOnboarding = { route = AppRoute.ONBOARDING },
+                            onOpenCalibration = {
+                                if (perms.cameraGranted) {
+                                    GcForegroundService.startSafe(this@MainActivity, true)
+                                }
+                                route = AppRoute.CALIBRATION
+                            },
+                            onCameraGranted = { perms = readPermissions() },
+                        )
+
+                        AppRoute.CALIBRATION -> CalibrationScreen(
+                            onSave = { model ->
+                                scope.launch {
+                                    preferences.saveCalibration(model)
+                                    GcAccessibilityService.instance?.reloadCalibrationIfActive()
+                                    route = AppRoute.DASHBOARD
+                                }
+                            },
+                            onCancel = { route = AppRoute.DASHBOARD },
+                        )
                     }
                 }
             }

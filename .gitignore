@@ -13,3 +13,6 @@
 *.jks
 *.keystore
 keystore.properties
+
+# Downloaded during CI build
+app/src/main/assets/*.task
