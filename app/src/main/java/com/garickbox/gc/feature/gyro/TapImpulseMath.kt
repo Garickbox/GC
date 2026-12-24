@@ -25,8 +25,8 @@ class TapImpulseMath {
     }
 
     private var prevMag = 0f
-    private var lastRawTapMs = 0L
-    private var lastFastGyroMs = 0L
+    private var lastRawTapMs = -10_000L
+    private var lastFastGyroMs = -10_000L
 
     var pendingCount: Int = 0
         private set
@@ -34,8 +34,8 @@ class TapImpulseMath {
 
     fun reset() {
         prevMag = 0f
-        lastRawTapMs = 0L
-        lastFastGyroMs = 0L
+        lastRawTapMs = -10_000L
+        lastFastGyroMs = -10_000L
         pendingCount = 0
         lastPendingTapMs = 0L
     }

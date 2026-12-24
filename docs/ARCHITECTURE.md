@@ -1,4 +1,4 @@
-# GC v0.6.0 Architecture
+# GC v0.6.1 Architecture
 
 ```text
 Gyroscope (TYPE_GYROSCOPE / GAME_ROTATION_VECTOR, 50-100 Hz)

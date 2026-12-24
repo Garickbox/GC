@@ -32,29 +32,51 @@ jobs:
       - name: Run unit tests
         run: |
           set -o pipefail
-          gradle testDebugUnitTest --stacktrace 2>&1 | tee /tmp/test.log
+          gradle testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee /tmp/test.log
 
       - name: Report test/compile error annotations
         if: failure()
         run: |
           if [ -f /tmp/test.log ]; then
-            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|AssertionError|FAILED|Exception" /tmp/test.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
+            echo "=== TEST/COMPILE LOG TAIL ==="
+            tail -n 60 /tmp/test.log
+            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|AssertionError|FAILED|Exception" /tmp/test.log > /tmp/test_errs.txt || true
+            {
+              echo "### Unit Test / Compile Failure"
+              echo '```text'
+              if [ -s /tmp/test_errs.txt ]; then head -n 40 /tmp/test_errs.txt; else tail -n 40 /tmp/test.log; fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ -s /tmp/test_errs.txt ]; then
+              head -n 25 /tmp/test_errs.txt | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+            fi
           fi
 
       - name: Build Debug APK
         run: |
           set -o pipefail
-          gradle assembleDebug --stacktrace 2>&1 | tee /tmp/build.log
+          gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee /tmp/build.log
 
       - name: Report build error annotations
         if: failure()
         run: |
           if [ -f /tmp/build.log ]; then
-            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|ERROR:|FAILED" /tmp/build.log | head -n 25 | while IFS= read -r line; do
-              echo "::error::${line}"
-            done
+            echo "=== BUILD LOG TAIL ==="
+            tail -n 60 /tmp/build.log
+            grep -E "e: |FAILURE:|What went wrong:|Could not |Duplicate class|Unresolved reference|ERROR:|FAILED" /tmp/build.log > /tmp/build_errs.txt || true
+            {
+              echo "### Debug APK Build Failure"
+              echo '```text'
+              if [ -s /tmp/build_errs.txt ]; then head -n 40 /tmp/build_errs.txt; else tail -n 40 /tmp/build.log; fi
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ -s /tmp/build_errs.txt ]; then
+              head -n 25 /tmp/build_errs.txt | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+            fi
           fi
 
       - name: Upload Debug APK artifact
@@ -66,7 +88,7 @@ jobs:
 
       - name: Build Release APK (on version tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gradle assembleRelease --stacktrace
+        run: gradle assembleRelease --stacktrace --no-daemon
 
       - name: Upload Release APK artifact
         if: startsWith(github.ref, 'refs/tags/v')
