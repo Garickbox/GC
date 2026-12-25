@@ -65,7 +65,7 @@ class GyroAirMouseController(
         onTapSequence = { type ->
             if (!isPaused && config.tapEnabled) {
                 val anchor = preTapPoint ?: overlayRenderer.currentPoint
-                val runTap: () -> Unit = {
+                mainHandler.post {
                     flashTint(if (type == TapFeedbackType.TRIPLE) "long" else "tap")
                     when (type) {
                         TapFeedbackType.SINGLE -> onCommand(ControlCommand.ClickAt(anchor))
@@ -73,7 +73,6 @@ class GyroAirMouseController(
                         TapFeedbackType.TRIPLE -> onCommand(ControlCommand.LongClickAt(anchor))
                     }
                 }
-                mainHandler.post(runTap)
             }
         },
     )
@@ -122,8 +121,7 @@ class GyroAirMouseController(
         }
         if (cfg.tapEnabled) tapDetector.start()
 
-        val attach: () -> Unit = { attachHud() }
-        mainHandler.post(attach)
+        mainHandler.post { attachHud() }
     }
 
     fun updateConfig(cfg: GyroConfig) {
@@ -137,11 +135,10 @@ class GyroAirMouseController(
             overlayRenderer.setSnapTarget(null)
         }
         if (uiChanged && isRunning) {
-            val reattach: () -> Unit = {
+            mainHandler.post {
                 detachHud()
                 attachHud()
             }
-            mainHandler.post(reattach)
         }
     }
 
@@ -157,11 +154,10 @@ class GyroAirMouseController(
             if (isRunning && config.tapEnabled) tapDetector.start()
             overlayRenderer.setTintMode("normal")
         }
-        val upd: () -> Unit = {
+        mainHandler.post {
             pauseBtn?.text = if (isPaused) "▶" else "⏸"
             updateDotColor(if (isPaused) "#A855F7" else "#10B981")
         }
-        mainHandler.post(upd)
     }
 
     fun resetMotion() {
@@ -175,8 +171,7 @@ class GyroAirMouseController(
         runCatching { sensorManager?.unregisterListener(this) }
         tapDetector.stop()
         overlayRenderer.setSnapTarget(null)
-        val detach: () -> Unit = { detachHud() }
-        mainHandler.post(detach)
+        mainHandler.post { detachHud() }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -186,10 +181,12 @@ class GyroAirMouseController(
         val (rateYaw, ratePitch) = if (ev.sensor.type == Sensor.TYPE_GYROSCOPE) {
             mapForDisplayRotation(ev.values[1], ev.values[0])
         } else {
-            runCatching {
+            try {
                 SensorManager.getRotationMatrixFromVector(rotMatrix, ev.values)
                 SensorManager.getOrientation(rotMatrix, angles)
-            }.onFailure { return }
+            } catch (_: Exception) {
+                return
+            }
             val az = angles[0]
             val pt = angles[1]
             if (!hasPrevRot) {
@@ -216,7 +213,7 @@ class GyroAirMouseController(
         )
         if (dx == 0f && dy == 0f) return
 
-        val runMove: () -> Unit = {
+        mainHandler.post {
             overlayRenderer.moveDelta(dx, dy)
             val pt = overlayRenderer.currentPoint
             val snap = if (config.targetSnapEnabled) {
@@ -226,7 +223,6 @@ class GyroAirMouseController(
             }
             overlayRenderer.setSnapTarget(snap)
         }
-        mainHandler.post(runMove)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -234,11 +230,10 @@ class GyroAirMouseController(
     private fun flashTint(tint: String) {
         overlayRenderer.setTintMode(tint)
         updateDotColor(if (tint == "long") "#F43F5E" else "#FBBF24")
-        val restore: () -> Unit = {
+        mainHandler.postDelayed({
             overlayRenderer.setTintMode(if (isPaused) "paused" else "normal")
             updateDotColor(if (isPaused) "#A855F7" else "#10B981")
-        }
-        mainHandler.postDelayed(restore, 220L)
+        }, 220L)
     }
 
     fun temporarilyHideIfCovering(pt: CursorPoint): Boolean {

@@ -190,8 +190,7 @@ class GcAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
-        val stop: () -> Unit = { stopControl() }
-        mainHandler.post(stop)
+        mainHandler.post { stopControl() }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -268,11 +267,10 @@ class GcAccessibilityService : AccessibilityService() {
                 is ControlCommand.DoubleClickAt -> {
                     vibrate(18L, 160)
                     performTapWithHiding(cmd.point, 55L)
-                    val second: () -> Unit = {
+                    mainHandler.postDelayed({
                         vibrate(18L, 160)
                         performTapWithHiding(cmd.point, 55L)
-                    }
-                    mainHandler.postDelayed(second, 135L)
+                    }, 135L)
                 }
                 is ControlCommand.LongClickAt -> {
                     vibrate(45L, 210)
@@ -286,8 +284,7 @@ class GcAccessibilityService : AccessibilityService() {
                     val pt = renderer.currentPoint
                     vibrate(18L, 160)
                     performTapWithHiding(pt, 55L)
-                    val second: () -> Unit = { performTapWithHiding(pt, 55L) }
-                    mainHandler.postDelayed(second, 135L)
+                    mainHandler.postDelayed({ performTapWithHiding(pt, 55L) }, 135L)
                 }
                 ControlCommand.LongClick -> {
                     vibrate(45L, 210)
@@ -385,8 +382,8 @@ class GcAccessibilityService : AccessibilityService() {
         val restoreAll: () -> Unit = {
             if (hidHud) gyroController?.restoreVisibility()
         }
-        val exec: () -> Unit = {
-            runCatching {
+        val exec = Runnable {
+            try {
                 val path = Path().apply { moveTo(pt.x, pt.y) }
                 val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
                 val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -408,13 +405,13 @@ class GcAccessibilityService : AccessibilityService() {
                     restoreAll()
                     tryNodeClickFallback(pt)
                 }
-            }.onFailure { e ->
+            } catch (e: Exception) {
                 Log.w(TAG, "dispatchGesture failed: ${e.message}")
                 restoreAll()
                 tryNodeClickFallback(pt)
             }
         }
-        if (hidHud) mainHandler.postDelayed(exec, 45L) else exec()
+        if (hidHud) mainHandler.postDelayed(exec, 45L) else exec.run()
     }
 
     private fun performScroll(direction: ScrollDirection) {
@@ -441,14 +438,14 @@ class GcAccessibilityService : AccessibilityService() {
     }
 
     private fun tryNodeClickFallback(pt: CursorPoint) {
-        runCatching {
+        try {
             val root = rootInActiveWindow ?: return
             val target = findClickableNodeAt(root, pt.x.toInt(), pt.y.toInt(), 0)
             if (target != null) {
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 _lastStatusMessage.value = "Клик (fallback ACTION_CLICK)"
             }
-        }.onFailure { e ->
+        } catch (e: Exception) {
             Log.w(TAG, "Node fallback error: ${e.message}")
         }
     }
@@ -461,7 +458,11 @@ class GcAccessibilityService : AccessibilityService() {
     ): AccessibilityNodeInfo? {
         if (depth > 24) return null
         val rect = Rect()
-        runCatching { node.getBoundsInScreen(rect) }.onFailure { return null }
+        try {
+            node.getBoundsInScreen(rect)
+        } catch (_: Exception) {
+            return null
+        }
         if (!rect.contains(x, y)) return null
         val count = node.childCount.coerceAtMost(64)
         for (i in 0 until count) {
@@ -474,7 +475,7 @@ class GcAccessibilityService : AccessibilityService() {
 
     private fun vibrate(durationMs: Long, amplitude: Int) {
         if (!currentConfig.hapticEnabled) return
-        runCatching {
+        try {
             val vib = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as? VibratorManager
                 vm?.defaultVibrator
@@ -485,6 +486,8 @@ class GcAccessibilityService : AccessibilityService() {
             if (vib.hasVibrator()) {
                 vib.vibrate(VibrationEffect.createOneShot(durationMs, amplitude.coerceIn(1, 255)))
             }
+        } catch (_: Exception) {
+            // Device may lack vibrator or disallow haptics
         }
     }
 
