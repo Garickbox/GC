@@ -113,10 +113,13 @@ class GyroAirMouseController(
         preTapPoint = null
         math.resetAll()
 
+        val sm = sensorManager
         val activeSensor = gyroSensor ?: rotSensor
-        if (sensorManager != null && activeSensor != null) {
-            runCatching {
-                sensorManager.registerListener(this, activeSensor, SensorManager.SENSOR_DELAY_GAME)
+        if (sm != null && activeSensor != null) {
+            try {
+                sm.registerListener(this, activeSensor, SensorManager.SENSOR_DELAY_GAME)
+            } catch (_: Exception) {
+                // Sensor registration unavailable on this device
             }
         }
         if (cfg.tapEnabled) tapDetector.start()
